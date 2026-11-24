@@ -39,5 +39,6 @@ detailed vendor-register/protocol archaeology):
 3. Build with [ARCH-INSTALL.md](ARCH-INSTALL.md).
 4. Bring up WiFi with [WIFI-WORKAROUND.md](WIFI-WORKAROUND.md).
 5. Keep [UFS-LPM.md](UFS-LPM.md) in mind when changing the UFS/power setup.
-6. For the post-install systemd, RTC, charge-limit and Cloudflare details read
-   [SYSTEM-INTEGRATION.md](SYSTEM-INTEGRATION.md).
+6. For the post-install systemd, RTC and Cloudflare details read
+   [SYSTEM-INTEGRATION.md](SYSTEM-INTEGRATION.md); charge control is
+   [CHARGE-CONTROL.md](CHARGE-CONTROL.md).

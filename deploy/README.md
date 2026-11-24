@@ -2,8 +2,9 @@
 # Deploy files
 
 Installables for the subsystems that need more than a DTS node: WiFi
-(QCA6390 workaround, [`docs/WIFI-WORKAROUND.md`](../docs/WIFI-WORKAROUND.md))
-and audio ([`docs/AUDIO.md`](../docs/AUDIO.md)).
+(QCA6390 workaround, [`docs/WIFI-WORKAROUND.md`](../docs/WIFI-WORKAROUND.md)),
+audio ([`docs/AUDIO.md`](../docs/AUDIO.md)) and charge control
+([`docs/CHARGE-CONTROL.md`](../docs/CHARGE-CONTROL.md)).
 
 | File | Purpose |
 |---|---|
@@ -78,6 +79,33 @@ but nothing starts them.
 **Amp levels live in the UCM**, not in the init script: PulseAudio reapplies
 them every time it opens the card, so `amixer cset` does not survive a restart.
 Change `ucm2/Xiaomi/umi/HiFi.conf` to move them.
+
+## Charge control
+
+| File | Purpose |
+|---|---|
+| `umi-charge-trickle` | keeps the battery in the 70–90 % band, pulsing charging 10 s / 60 s |
+| `umi-charge-trickle.service` | oneshot, `TimeoutStartSec=5` |
+| `umi-charge-trickle.timer` | fires 20 s after boot, then every 2 s |
+
+Install, as root:
+
+```sh
+install -m755 deploy/umi-charge-trickle         /usr/local/sbin/umi-charge-trickle
+install -m644 deploy/umi-charge-trickle.service /etc/systemd/system/
+install -m644 deploy/umi-charge-trickle.timer   /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now umi-charge-trickle.timer
+```
+
+Why a duty cycle instead of a charge cut-off, the measurements behind it, and how
+to verify the result are in [`docs/CHARGE-CONTROL.md`](../docs/CHARGE-CONTROL.md).
+
+**Do not install this together with the old `umi-charge-limit` units** (removed
+from this directory, still in git history): both write
+`charging_enabled` with different thresholds and intervals, and the last writer
+wins. `install -m644` is also not a typo — see the `203/EXEC` trap in
+`docs/SYSTEM-INTEGRATION.md` §3.
 
 ## SSH keys and host aliases
 

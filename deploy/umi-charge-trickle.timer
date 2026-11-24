@@ -1,0 +1,14 @@
+[Unit]
+Description=Re-apply umi trickle charge (carica lenta a ciclo di lavoro)
+
+[Timer]
+# Il primo avvio dopo il boot: deve essere frequente, perche' la fase del
+# ciclo si ricava dall'orologio e un passo grosso della unit renderebbe il
+# ciclo irregolare. Ogni 2 s: 10 s accesa ogni 60 s.
+OnBootSec=20s
+OnUnitActiveSec=2s
+AccuracySec=0.5s
+Unit=umi-charge-trickle.service
+
+[Install]
+WantedBy=timers.target

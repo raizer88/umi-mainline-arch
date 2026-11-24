@@ -1,0 +1,8 @@
+[Unit]
+Description=umi trickle charge (carica lenta a ciclo di lavoro)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/umi-charge-trickle
+# se lo script non termina, non bloccare il timer
+TimeoutStartSec=5

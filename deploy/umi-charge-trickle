@@ -1,0 +1,115 @@
+#!/bin/sh
+# umi-charge-trickle - carica lenta a ciclo di lavoro per Mi 10 (umi)
+#
+# PERCHE' UN CICLO DI LAVORO E NON UN LIMITE DI CORRENTE
+#
+# Misurato il 24/11/2026 sul dispositivo:
+#
+#   current_max=500mA (default)      -> -666 mA,  pmic 46 C
+#   current_max=100mA riscritto /2s  -> -696 mA,  pmic 46 C   <-- nessun effetto
+#   charging_enabled ON 15s / OFF 30s-> -239 mA,  pmic 43 C   <-- funziona
+#
+# Il limite di corrente non ha effetto: si scrive in USBIN_CURRENT_LIMIT_CFG ma
+# l'AICL del PMIC lo ricalcola da solo, e sotto ~500 mA la carica si ferma del
+# tutto invece di rallentare. Il ciclo di lavoro sulla abilitazione della carica
+# e' invece affidabile e riduce sia la corrente media sia la temperatura.
+#
+# Il dispositivo sta fisso sul caricatore e consuma poco: una carica lenta
+# continua tiene la batteria carica senza i picchi termici della carica piena.
+#
+# Lo stato NON viene memorizzato: la fase del ciclo si ricava dall'orologio
+# (epoch % PERIOD), quindi lo script e' idempotente e senza stato. Se il timer
+# viene eseguito piu' o meno spesso del previsto, il comportamento non cambia.
+#
+# Installare come /usr/local/sbin/umi-charge-trickle, eseguito come root dal
+# timer umi-charge-trickle.timer (vedi docs/CHARGE-CONTROL.md).
+#
+# QUANDO QUALCOSA NON FUNZIONA, PERO', NON DEVE TACERE. Un path sysfs
+# rinominato o una scrittura rifiutata lasciano il device a 100% senza che
+# nessuno se ne accorga: per questo i fallimenti si loggano, una volta per
+# condizione (dedup in /run, che e' tmpfs e si svuota al boot: nessuno stato
+# persistente, la fase del ciclo resta derivata dall'orologio).
+#
+# NON installare insieme a umi-charge-limit*: scrivono lo stesso attributo con
+# soglie e cadenze diverse e vince l'ultimo che scrive. I vecchi file 80/70 sono
+# stati rimossi dal repo (restano nella storia git).
+set -u
+
+# TRE BANDE (l'utente ha detto "va bene anche 70-90 di carica"):
+#
+#   cap >= HIGH (90)  -> carica OFF: non si stressa la batteria
+#   cap <  LOW (70)   -> carica PIENA: si recupera in fretta quando serve
+#   70 <= cap < 90    -> TRICKLE: ciclo di lavoro, corrente media bassa
+#
+# La banda morta 70-90 e' quella in cui il dispositivo passa la maggior parte
+# del tempo (sta fisso sul caricatore e consuma poco), e il trickle la tiene
+# stabile senza i picchi termici della carica piena.
+#
+# PERCHE' NON UNA SOGLIA SOLA A 80: con HIGH=80 misurato che la batteria si
+# fermava a 80-83% e il trickle restava inattivo: il telefono andava avanti a
+# VBUS con la carica sempre spenta.
+HIGH="${HIGH:-90}"
+LOW="${LOW:-70}"
+
+# Ciclo di lavoro: ON secondi su PERIOD. 10/60 = ~17% -> ~110 mA medi.
+PERIOD="${PERIOD_SEC:-60}"
+ON="${ON_SEC:-10}"
+
+CHARGER=/sys/class/power_supply/pm8150b-charger/charging_enabled
+BATTERY=/sys/class/power_supply/qcom-battery/capacity
+
+# Stato solo per il dedup dei log di errore, mai per il controllo: la fase del
+# ciclo resta derivata dall'orologio.
+ERRSTATE=/run/umi-charge-trickle.err
+say_once() {
+    # $1 chiave di dedup, $2 messaggio
+    [ "$(cat "$ERRSTATE" 2>/dev/null || echo '')" = "$1" ] && return 0
+    logger -t umi-charge-trickle "ERRORE: $2"
+    printf '%s' "$1" > "$ERRSTATE" 2>/dev/null || true
+}
+clear_err() {
+    [ -f "$ERRSTATE" ] && rm -f "$ERRSTATE" 2>/dev/null
+    return 0
+}
+
+[ -w "$CHARGER" ] || { say_once charger-missing "$CHARGER non scrivibile: la carica NON e' controllata"; exit 0; }
+[ -r "$BATTERY" ] || { say_once battery-missing "$BATTERY non leggibile: capacita' ignota"; exit 0; }
+
+capacity=$(cat "$BATTERY" 2>/dev/null) || capacity=''
+case "$capacity" in
+    ''|*[!0-9]*) say_once bad-capacity "capacity non numerica (\"$capacity\"): salto"; exit 0 ;;
+esac
+
+if [ "$capacity" -ge "$HIGH" ]; then
+    want=0
+    reason="stop (cap=$capacity >= $HIGH)"
+elif [ "$capacity" -lt "$LOW" ]; then
+    # batteria bassa: carica piena, nessun ciclo. Recuperare in fretta quando
+    # la batteria e' scarica conta piu' del calore, e in quella banda il PMIC
+    # e' comunque meno stressato che al 90%.
+    want=1
+    reason="piena (cap=$capacity < $LOW)"
+else
+    now=$(date +%s)
+    phase=$(( now % PERIOD ))
+    if [ "$phase" -lt "$ON" ]; then
+        want=1
+    else
+        want=0
+    fi
+    reason="trickle (cap=$capacity, fase=$phase/$PERIOD)"
+fi
+
+current=$(cat "$CHARGER" 2>/dev/null || echo "")
+if [ "$current" != "$want" ]; then
+    if printf '%s' "$want" > "$CHARGER" 2>/dev/null; then
+        # Se l'attributo fosse scrivibile ma non leggibile, $current sarebbe
+        # vuoto a ogni giro e il log del cambio uscirebbe ogni 2 s: in quel caso
+        # si tace (la scrittura e' comunque riuscita).
+        [ -n "$current" ] && logger -t umi-charge-trickle "carica $current -> $want  $reason"
+        clear_err
+    else
+        say_once write-failed "scrittura su $CHARGER fallita: la carica resta a $current"
+    fi
+fi
+exit 0

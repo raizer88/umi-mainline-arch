@@ -117,7 +117,7 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 ```
 
-## 4. Charge limit without `charge_control_end_threshold`
+## 4. Charge control without `charge_control_end_threshold`
 
 The stock power-supply class does **not** expose
 `charge_control_end_threshold`, and on some units `/sys/class/power_supply/battery/*`
@@ -131,10 +131,20 @@ echo 0 | sudo tee /sys/class/power_supply/pm8150b-charger/charging_enabled
 echo 1 | sudo tee /sys/class/power_supply/pm8150b-charger/charging_enabled
 ```
 
-A oneshot service plus a 60 s timer implements an 80/70 limit: above 80 % write
-0, below 70 % write 1. This is a **software workaround**, not a battery-health
-guarantee; 24/7 at 100 % is still a swelling risk. The service is in
-`deploy/`/`docs` examples and is re-applied at boot.
+A fixed 80/70 cut-off was tried first and measured to be the wrong shape: the unit
+sat at 80–83 % with charging **always off**, i.e. the limit did not slow the charge,
+it stopped it. Limiting the charge **current** does not work either: the value is
+written to `USBIN_CURRENT_LIMIT_CFG` but the PMIC's AICL recomputes it, and below
+~500 mA charging stops instead of slowing down.
+
+What works is a duty cycle on the same attribute.
+[`deploy/umi-charge-trickle`](../deploy/umi-charge-trickle) keeps 90/70 as outer
+bounds and pulses charging 10 s out of 60 in between — measured at −239 mA / 43 °C
+against −666 mA / 46 °C charging fully. Installation, the measurements in full and
+the failure modes are in [CHARGE-CONTROL.md](CHARGE-CONTROL.md).
+
+This is a **software mitigation**, not a battery-health guarantee: 24/7 at ~90 % is
+still a swelling risk, reduced but not removed.
 
 Charger-only logs (`qcom,pmic-typec ... probe failed -22`,
 `Apsd not ready`, `bq2597x` I2C warning at shutdown) are noisy but were not the
