@@ -1,8 +1,9 @@
 # CPU frequency and benchmark (Xiaomi Mi 10 / umi)
 
-Status: **works with the opt-in cpufreq/CPR kernel** (2026-11-15).
-The default bring-up kernel still leaves cpufreq/CPR off; the experimental
-fragment enables them.
+Status: **default since 2026-12-21**, first verified with the opt-in cpufreq/CPR
+kernel on 2026-11-15. `config/umi.config` now enables `QCOM_CPR` and
+`ARM_QCOM_CPUFREQ_HW`; `config/umi-cpufreq.config` remains as a redundant
+opt-in fragment for older trees.
 
 ## What the kernel exposes
 
@@ -66,28 +67,24 @@ The A77 clusters are now clearly faster than the A55s, and the aggregate is
 about 2.1x the fixed-clock result. The prime/gold ratio is 1.784 / 1.519 = 1.17,
 matching 2.8416 / 2.4192.
 
-## How to build the opt-in kernel
+## How the cpufreq/CPR options are built
 
-The default `config/umi.config` keeps CPR/cpufreq off. The experimental fragment
-is `config/umi-cpufreq.config`:
+`config/umi.config` enables `CONFIG_QCOM_CPR=y` and
+`CONFIG_ARM_QCOM_CPUFREQ_HW=y` by default since 2026-12-21. The old
+`config/umi-cpufreq.config` fragment is kept for older trees; passing
+`EXTRA_CONFIG=config/umi-cpufreq.config ALLOW_CPUFREQ=1` is harmless but no
+longer needed. `scripts/build.sh` now checks both symbols with `check_y`.
 
-```
-CONFIG_QCOM_CPR=y
-CONFIG_ARM_QCOM_CPUFREQ_HW=y
-# CONFIG_ARM_QCOM_CPUFREQ_NVMEM is not set
-```
-
-Build with the opt-in flags:
+Build normally:
 
 ```sh
-EXTRA_CONFIG=config/umi-cpufreq.config ALLOW_CPUFREQ=1 \
 TREE=/root/linux JOBS=16 sh scripts/build.sh
 ```
 
-`scripts/build.sh` appends `EXTRA_CONFIG` after `config/umi.config` and skips
-the `check_n QCOM_CPR/ARM_QCOM_CPUFREQ_HW` guard only when
-`ALLOW_CPUFREQ=1`. The `config-audit.py` still lists them as "must not" for the
-initial bring-up; this is an explicit experiment, not the default path.
+The default build's `out/config-effective` must contain both `=y`. The
+2026-12-21 benchmark with this opt-in build: `schedutil` reaches
+1804800 / 2419200 / 2841600 Hz under load; aggregate SHA-256 went from
+4.226 to 8.372 GB/s (+98%).
 
 Pack the boot image with the normal Arch initramfs:
 
@@ -98,11 +95,12 @@ python3 tools/pack-umi.py \
   -o out/boot-umi-cpufreq.img
 ```
 
-The tested image is `boot-umi-cpufreq.img` (md5 `c35064d91eb1d845b131dcdbd7007779`).
-Keep a known-good rollback: `out/boot-before-cpufreq.img`
-(md5 `6f72e422a5a2c9984ed70be4fe8c8294`). On this unit the `boot` partition is
-`/dev/sde50` (128 MB; the image occupies the first ~16 MB). TWRP can restore it
-with `dd` if the CPR kernel does not boot.
+The tested 2026-12-21 image is `boot-umi-cpufreq.img` (16.338.944 byte,
+SHA-256 `2B934C08F5947A35CDCE95292324323B49A329695A9A903B64F81E7F91204128`).
+It was written to `/dev/disk/by-partlabel/boot` (`/dev/sde50`, 128 MiB; the
+image occupies the first ~16 MiB) in December 2026 and booted normally.
+Keep a rollback image before flashing; TWRP or fastboot can restore it with
+`dd` / `fastboot flash boot` if the CPR kernel does not boot.
 
 ## Why this works
 

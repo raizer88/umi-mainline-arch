@@ -38,7 +38,7 @@ dts/xiaomi-umi-battery.dtsi       电池 + fg + charger + bq25970 的 DT
    - `battery`（`simple-battery`，4.68 Ah / 4.4 V，抄他们的近似值）；
    - `pmic@2` 下加 `pm8150b_fg: fuel-gauge@4000` 和
      `pm8150b_charger: charger@1000`（带 8 个 IRQ 名，驱动实际只用到
-     `bat-ov` / `usbin-icl-change` / `wdog-bark`）；
+     `bat-ov` / `usbin-plugin` / `usbin-icl-change` / `wdog-bark`）；
    - `&pm8150b_vbus` 打开（500 mA..3 A）；
    - `&i2c15` 上挂 `bq25970@0x66`（`ti,bq2597x-standalone`，irq = GPIO68），
      外加 `bq2597x_master_int_default` pinctrl。
@@ -54,7 +54,7 @@ dts/xiaomi-umi-battery.dtsi       电池 + fg + charger + bq25970 的 DT
 dmesg | grep -i -e pm8150b -e qcom_fg -e bq25970 -e smb5
 
 # 2. 设备出现没有
-ls /sys/class/power_supply/          # 期望：battery / pm8150b-charger(或类似)
+ls /sys/class/power_supply/          # 期望：qcom-battery / pm8150b_charger(或类似)
 
 # 3. 读数据
 cat /sys/class/power_supply/*/capacity

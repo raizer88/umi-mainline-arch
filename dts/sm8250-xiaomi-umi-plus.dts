@@ -5,7 +5,7 @@
  * 只有在 sm8250-xiaomi-umi.dts 已经能稳定进 console 之后再来玩这个。
  * 每个外设都标注了主线需要的前置条件，缺一个就会 probe 失败或卡死：
  *
- *   GPU(A650)      : 需要 a650_zap.mbn 放进 rootfs /lib/firmware
+ *   GPU(A650)      : 需要 a650_zap.mdt 放进 rootfs /lib/firmware
  *   PCIe + QCA6390 : 需要 qca6390 的 amss.bin/m3.bin/bdwlan.elf，且 CONFIG_ATH11K_PCI
  *   ADSP/CDSP/SLPI : 需要各自的 .mbn + .jsn，缺固件会 fail(-ENOENT)，不会崩，但会刷屏
  *   Venus          : 同上
@@ -29,8 +29,8 @@
 		 * pinctrl state（已从 common dtsi 删掉），也不能 request 这两个 GPIO。
 		 * 等 NORTH 能访问了（查 interconnects / XPU 配置）再恢复。 */
 		vddaon-supply = <&vreg_s6a_0p95>;
-		vddpmu-supply = <&vreg_s6a_0p95>;
-		vddrfa0p95-supply = <&vreg_s6a_0p95>;
+		vddpmu-supply = <&vreg_s2f_0p95>;
+		vddrfa0p95-supply = <&vreg_s2f_0p95>;
 		vddrfa1p3-supply = <&vreg_s8c_1p35>;
 		vddrfa1p9-supply = <&vreg_s5a_1p9>;
 		vddpcie1p3-supply = <&vreg_s8c_1p35>;
@@ -53,6 +53,32 @@
 	};
 };
 
+/* ---------------------------------------------------------------- 显示子系统
+ * 与 umi/umi-wifi 同一套：mdss、DSI0 和 PHY 打开，面板驱动成功后
+ * umi_panel_ready 才置位，触摸的 -EPROBE_DEFER 才会结束。
+ */
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&vreg_l9a_1p2>;
+	status = "okay";
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l5a_0p88>;
+	status = "okay";
+};
+
+#include "xiaomi-umi-panels.dtsi"
+
+&mdss_dsi0 {
+	umi-panel@0 {
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+	};
+};
+
 /* ---------------------------------------------------------------- GPU (freedreno) */
 &gmu {
 	status = "okay";
@@ -62,7 +88,7 @@
 	status = "okay";
 
 	zap-shader {
-		firmware-name = "qcom/sm8250/xiaomi/umi/a650_zap.mbn";
+		firmware-name = "qcom/a650_zap.mdt";
 	};
 };
 
@@ -130,27 +156,7 @@
 };
 
 /* ---------------------------------------------------------------- 触摸
- * 主线没有 `st,fts` 驱动 → 这个节点现在不会被任何 driver 绑定。
- * 先 disabled 免得 DECONFLICT/探测噪声；要驱动见 RUNBOOK 第 6 阶段。
+ * 与 umi/umi-wifi 共用硬件验证过的节点定义（&i2c13、IRQ_TYPE_LEVEL_LOW、
+ * reset 高有效）。不要再在这里复制一份。
  */
-&i2c3 {
-	clock-frequency = <400000>;
-	status = "okay";
-
-	touchscreen@49 {
-		compatible = "st,fts";
-		reg = <0x49>;
-		interrupt-parent = <&tlmm>;
-		interrupts = <39 IRQ_TYPE_EDGE_FALLING>;
-		reset-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
-		avdd-supply = <&touch_vddio_vreg>;
-		vdd-supply = <&pm8150a_l1_workaround>;
-		touchscreen-size-x = <1080>;
-		touchscreen-size-y = <2340>;
-		pinctrl-names = "default", "sleep";
-		pinctrl-0 = <&ts_active>;
-		pinctrl-1 = <&ts_int_suspend &ts_reset_suspend>;
-
-		status = "disabled";
-	};
-};
+#include "sm8250-xiaomi-umi-touch.dtsi"

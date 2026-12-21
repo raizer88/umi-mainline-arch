@@ -6,6 +6,7 @@
 #include <linux/kernel.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
@@ -99,6 +100,7 @@ struct qcom_fg_chip {
 
 	struct power_supply *batt_psy;
 	struct power_supply_battery_info *batt_info;
+	struct mutex batt_info_lock;
 	struct power_supply *chg_psy;
 	int status;
 	struct delayed_work status_changed_work;
@@ -107,8 +109,8 @@ struct qcom_fg_chip {
 	struct completion sram_access_revoked;
 	struct workqueue_struct *sram_wq;
 	struct delayed_work sram_release_access_work;
-	spinlock_t sram_request_lock;
-	spinlock_t sram_rw_lock;
+	struct mutex sram_request_lock;
+	struct mutex sram_rw_lock;
 	int sram_requests;
 };
 
@@ -232,7 +234,7 @@ static int qcom_fg_sram_request_access(struct qcom_fg_chip *chip)
 	bool sram_accessible;
 	int ret;
 
-	spin_lock(&chip->sram_request_lock);
+	mutex_lock(&chip->sram_request_lock);
 
 	sram_accessible = qcom_fg_sram_check_access(chip);
 
@@ -246,14 +248,14 @@ static int qcom_fg_sram_request_access(struct qcom_fg_chip *chip)
 			dev_err(chip->dev,
 				"Failed to set SRAM access request bit: %d\n", ret);
 
-			spin_unlock(&chip->sram_request_lock);
+			mutex_unlock(&chip->sram_request_lock);
 			return ret;
 		}
 	}
 
 	chip->sram_requests++;
 
-	spin_unlock(&chip->sram_request_lock);
+	mutex_unlock(&chip->sram_request_lock);
 
 	/* Wait to get access to SRAM, and try again if interrupted */
 	do {
@@ -265,9 +267,9 @@ static int qcom_fg_sram_request_access(struct qcom_fg_chip *chip)
 	if (ret <= 0) {
 		ret = -ETIMEDOUT;
 
-		spin_lock(&chip->sram_request_lock);
+		mutex_lock(&chip->sram_request_lock);
 		chip->sram_requests--;
-		spin_unlock(&chip->sram_request_lock);
+		mutex_unlock(&chip->sram_request_lock);
 	} else {
 		ret = 0;
 
@@ -285,7 +287,7 @@ static int qcom_fg_sram_request_access(struct qcom_fg_chip *chip)
  */
 static void qcom_fg_sram_release_access(struct qcom_fg_chip *chip)
 {
-	spin_lock(&chip->sram_request_lock);
+	mutex_lock(&chip->sram_request_lock);
 
 	chip->sram_requests--;
 
@@ -299,7 +301,7 @@ static void qcom_fg_sram_release_access(struct qcom_fg_chip *chip)
 		queue_delayed_work(chip->sram_wq, &chip->sram_release_access_work,
 			msecs_to_jiffies(SRAM_ACCESS_RELEASE_DELAY_MS));
 
-	spin_unlock(&chip->sram_request_lock);
+	mutex_unlock(&chip->sram_request_lock);
 }
 
 static void qcom_fg_sram_release_access_worker(struct work_struct *work)
@@ -310,7 +312,7 @@ static void qcom_fg_sram_release_access_worker(struct work_struct *work)
 
 	chip = container_of(work, struct qcom_fg_chip, sram_release_access_work.work);
 
-	spin_lock(&chip->sram_request_lock);
+	mutex_lock(&chip->sram_request_lock);
 
 	/* Request access release if there are still no access requests */
 	if(chip->sram_requests == 0) {
@@ -318,7 +320,7 @@ static void qcom_fg_sram_release_access_worker(struct work_struct *work)
 		wait = true;
 	}
 
-	spin_unlock(&chip->sram_request_lock);
+	mutex_unlock(&chip->sram_request_lock);
 
 	if(!wait)
 		return;
@@ -381,7 +383,7 @@ static int qcom_fg_sram_read(struct qcom_fg_chip *chip,
 		return ret;
 	}
 
-	spin_lock(&chip->sram_rw_lock);
+	mutex_lock(&chip->sram_rw_lock);
 
 	dev_vdbg(chip->dev,
 		"Reading address 0x%x with offset %d of length %d from SRAM",
@@ -417,7 +419,7 @@ static int qcom_fg_sram_read(struct qcom_fg_chip *chip,
 		offset = 0;
 	}
 out:
-	spin_unlock(&chip->sram_rw_lock);
+	mutex_unlock(&chip->sram_rw_lock);
 	qcom_fg_sram_release_access(chip);
 
 	return ret;
@@ -444,7 +446,7 @@ static int qcom_fg_sram_write(struct qcom_fg_chip *chip,
 		return ret;
 	}
 
-	spin_lock(&chip->sram_rw_lock);
+	mutex_lock(&chip->sram_rw_lock);
 
 	dev_vdbg(chip->dev,
 		"Writing address 0x%x with offset %d of length %d to SRAM",
@@ -480,7 +482,7 @@ static int qcom_fg_sram_write(struct qcom_fg_chip *chip,
 		offset = 0;
 	}
 out:
-	spin_unlock(&chip->sram_rw_lock);
+	mutex_unlock(&chip->sram_rw_lock);
 	qcom_fg_sram_release_access(chip);
 
 	return ret;
@@ -512,7 +514,11 @@ static int qcom_fg_get_capacity(struct qcom_fg_chip *chip, int *val)
 		cap[0] = cap[0] < cap[1] ? cap[0] : cap[1];
 	}
 
-	*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 98, 0xff - 2) + 1;
+	/*
+	 * The register spans 1 (empty) to 255 (full): map it linearly
+	 * to 0..100 so that both endpoints are actually reachable.
+	 */
+	*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 100, 0xff - 2);
 
 	return 0;
 }
@@ -798,7 +804,7 @@ static int qcom_fg_gen3_get_temp_threshold(struct qcom_fg_chip *chip,
 	}
 
 	/* Resolution is 0.5C. Base is -30C. */
-	*val = (((5 * temp) / 10) - 30) * 10;
+	*val = temp * 5 - 300;
 	return 0;
 }
 
@@ -882,6 +888,37 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
 };
 
+static int qcom_fg_get_design_property(struct qcom_fg_chip *chip,
+		enum power_supply_property psp, union power_supply_propval *val)
+{
+	int ret = 0;
+
+	mutex_lock(&chip->batt_info_lock);
+	if (!chip->batt_info) {
+		ret = -ENODATA;
+		goto out;
+	}
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
+		val->intval = chip->batt_info->voltage_min_design_uv;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
+		val->intval = chip->batt_info->voltage_max_design_uv;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		val->intval = chip->batt_info->charge_full_design_uah;
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+out:
+	mutex_unlock(&chip->batt_info_lock);
+	return ret;
+}
+
 static int qcom_fg_get_property(struct power_supply *psy,
 		enum power_supply_property psp,
 		union power_supply_propval *val)
@@ -908,7 +945,7 @@ static int qcom_fg_get_property(struct power_supply *psy,
 				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
 				break;
 			}
-			if (temp == 100) {
+			if (temp >= 100) {
 				val->intval = POWER_SUPPLY_STATUS_FULL;
 				break;
 			}
@@ -940,13 +977,9 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		ret = chip->ops->get_voltage(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
-		val->intval = chip->batt_info->voltage_min_design_uv;
-		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
-		val->intval = chip->batt_info->voltage_max_design_uv;
-		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-		val->intval = chip->batt_info->charge_full_design_uah;
+		ret = qcom_fg_get_design_property(chip, psp, val);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
@@ -1069,8 +1102,9 @@ static int qcom_fg_clear_ima(struct qcom_fg_chip *chip,
 
 	if (run_err_clr_seq) {
 		ret = qcom_fg_iacs_clear_sequence(chip);
-		if (!ret)
-			return -EAGAIN;
+		if (ret)
+			return ret;
+		return -EAGAIN;
 	}
 
 	return 0;
@@ -1148,9 +1182,23 @@ static int qcom_fg_notifier_call(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+static void qcom_fg_put_batt_info(struct qcom_fg_chip *chip)
+{
+	struct power_supply_battery_info *info;
+
+	mutex_lock(&chip->batt_info_lock);
+	info = chip->batt_info;
+	chip->batt_info = NULL;
+	mutex_unlock(&chip->batt_info_lock);
+
+	if (info)
+		power_supply_put_battery_info(chip->batt_psy, info);
+}
+
 static int qcom_fg_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
+	struct power_supply_battery_info *batt_info = NULL;
 	struct qcom_fg_chip *chip;
 	const __be32 *prop_addr;
 	int irq;
@@ -1163,6 +1211,7 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	chip->dev = &pdev->dev;
+	mutex_init(&chip->batt_info_lock);
 	chip->ops = of_device_get_match_data(&pdev->dev);
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
@@ -1227,11 +1276,15 @@ static int qcom_fg_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, chip);
 
-	ret = power_supply_get_battery_info(chip->batt_psy, &chip->batt_info);
+	ret = power_supply_get_battery_info(chip->batt_psy, &batt_info);
 	if (ret) {
 		dev_err(&pdev->dev, "Failed to get battery info: %d\n", ret);
 		return ret;
 	}
+
+	mutex_lock(&chip->batt_info_lock);
+	chip->batt_info = batt_info;
+	mutex_unlock(&chip->batt_info_lock);
 
 	/* Initialize SRAM */
 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pmi8994-fg")) {
@@ -1246,6 +1299,11 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		init_completion(&chip->sram_access_revoked);
 
 		chip->sram_wq = create_singlethread_workqueue("qcom_fg");
+		if (!chip->sram_wq) {
+			dev_err(&pdev->dev, "Failed to create SRAM workqueue\n");
+			return -ENOMEM;
+		}
+
 		INIT_DELAYED_WORK(&chip->sram_release_access_work,
 			qcom_fg_sram_release_access_worker);
 
@@ -1254,11 +1312,11 @@ static int qcom_fg_probe(struct platform_device *pdev)
 						IRQF_ONESHOT, "mem-avail", chip);
 		if (ret < 0) {
 			dev_err(&pdev->dev, "Failed to request mem-avail IRQ: %d\n", ret);
-			return ret;
+			goto err_destroy_wq;
 		}
 
-		spin_lock_init(&chip->sram_request_lock);
-		spin_lock_init(&chip->sram_rw_lock);
+		mutex_init(&chip->sram_request_lock);
+		mutex_init(&chip->sram_rw_lock);
 		chip->sram_requests = 0;
 	}
 
@@ -1270,7 +1328,7 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		if (ret) {
 			dev_err(chip->dev,
 				"Failed to set cold threshold: %d\n", ret);
-			return ret;
+			goto err_destroy_wq;
 		}
 
 		ret = chip->ops->set_temp_threshold(chip,
@@ -1279,7 +1337,7 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		if (ret) {
 			dev_err(chip->dev,
 				"Failed to set warm threshold: %d\n", ret);
-			return ret;
+			goto err_destroy_wq;
 		}
 
 		ret = chip->ops->set_temp_threshold(chip,
@@ -1288,7 +1346,7 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		if (ret) {
 			dev_err(chip->dev,
 				"Failed to set cool threshold: %d\n", ret);
-			return ret;
+			goto err_destroy_wq;
 		}
 
 		ret = chip->ops->set_temp_threshold(chip,
@@ -1297,7 +1355,7 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		if (ret) {
 			dev_err(chip->dev,
 				"Failed to set hot threshold: %d\n", ret);
-			return ret;
+			goto err_destroy_wq;
 		}
 	}
 
@@ -1306,7 +1364,8 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	if (irq < 0) {
 		dev_err(&pdev->dev, "Failed to get irq soc-delta byname: %d\n",
 			irq);
-		return irq;
+		ret = irq;
+		goto err_destroy_wq;
 	}
 
 	ret = devm_request_threaded_irq(chip->dev, irq, NULL,
@@ -1314,15 +1373,17 @@ static int qcom_fg_probe(struct platform_device *pdev)
 					IRQF_ONESHOT, "soc-delta", chip);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "Failed to request soc-delta IRQ: %d\n", ret);
-		return ret;
+		goto err_destroy_wq;
 	}
 
 /* Optional: Get charger power supply for status checking */
 chip->chg_psy = devm_power_supply_get_by_reference(chip->dev,
 						    "power-supplies");
 if (IS_ERR(chip->chg_psy)) {
-	if (PTR_ERR(chip->chg_psy) == -EPROBE_DEFER)
-		return -EPROBE_DEFER;
+	if (PTR_ERR(chip->chg_psy) == -EPROBE_DEFER) {
+		ret = -EPROBE_DEFER;
+		goto err_destroy_wq;
+	}
 	dev_warn(chip->dev, "Failed to get charger supply: %ld\n",
 		 PTR_ERR(chip->chg_psy));
 	chip->chg_psy = NULL;
@@ -1337,18 +1398,33 @@ if (IS_ERR(chip->chg_psy)) {
 		if (ret) {
 			dev_err(chip->dev,
 				"Failed to register notifier: %d\n", ret);
-			return ret;
+			goto err_destroy_wq;
 		}
 	}
 
 	return 0;
+
+err_destroy_wq:
+	qcom_fg_put_batt_info(chip);
+
+	if (chip->sram_wq) {
+		destroy_workqueue(chip->sram_wq);
+		chip->sram_wq = NULL;
+	}
+
+	return ret;
 }
 
 static void qcom_fg_remove(struct platform_device *pdev)
 {
 	struct qcom_fg_chip *chip = platform_get_drvdata(pdev);
 
-	power_supply_put_battery_info(chip->batt_psy, chip->batt_info);
+	if (chip->chg_psy) {
+		power_supply_unreg_notifier(&chip->nb);
+		cancel_delayed_work_sync(&chip->status_changed_work);
+	}
+
+	qcom_fg_put_batt_info(chip);
 
 	if(chip->sram_wq)
 		destroy_workqueue(chip->sram_wq);

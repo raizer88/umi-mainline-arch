@@ -86,14 +86,6 @@
 		};
 	};
 
-	battery: battery {
-		compatible = "simple-battery";
-		voltage-min-design-microvolt = <3400000>;
-		voltage-max-design-microvolt = <4450000>;
-		energy-full-design-microwatt-hours = <18300000>;
-		charge-full-design-microamp-hours = <4780000>;
-	};
-
 	vph_pwr: vph-pwr-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "vph_pwr";
@@ -698,7 +690,14 @@
 	 * NORTH 引脚（pinctrl-sm8250.c 里 tile=NORTH 的全部）：
 	 *   4-23, 28-31, 66-68, 77-84, 92-124
 	 *
-	 * 代价：gpio14（霍尔键）、gpio20/21（WiFi/BT 使能）暂时不可用 —— 见下面被注释掉的节点。
+	 * 实际保留区间（与下面 gpio-reserved-ranges 逐项一致）：
+	 *   <4 8>(4-11)、<13 7>(13-19)、<21 3>(21-23)、<28 4>(28-31)、<40 4>(40-43)、
+	 *   <66 3>(66-68)、<77 2>(77-78)、<80 1>(80)、<82 3>(82-84)、<92 32>(92-123)。
+	 * 特意留空的引脚：12（面板 reset，见下）、79、81、124，以及 **20**。
+	 *   GPIO20 是否该留空尚未定论：它没有 reserved，gpiolib 在 init 时可以读到它，
+	 *   与「NORTH pin 一律 reserved」的安全规则不一致 —— 先按现状记录，待硬件确认。
+	 *
+	 * 代价：gpio14（霍尔键）、gpio21（BT 使能）暂时不可用 —— 见下面被注释掉的节点。
 	 *
 	 * ★ 2026-10-24 修正：**gpio12（面板 reset）单独放出来**。
 	 *   之前我拿 pin 28 一次 abort 就把整块 NORTH 全 reserved，连面板复位脚一起挡了。
@@ -706,7 +705,8 @@
 	 *       val = 0x000002c3  -> mux=0(GPIO), OE=1, drive=3, pull-up
 	 *   正是 ABL 配好的复位脚。所以 12 是好的，坏的是别的 pin。
 	 *
-	 *   所以这里拆成 <4 8>(4-11) + <13 11>(13-23)，把 12 留出来给 reset-gpios。
+	 *   所以这里拆成 <4 8>(4-11) + <13 7>(13-19) + <21 3>(21-23)，把 12 留出来给
+	 *   reset-gpios；注意 20 不在这两段里，是空的。
 	 *
 	 *   ⚠⚠ 绝对不要写「批量探测 NORTH 引脚」的诊断：我曾用
 	 *      copy_from_kernel_nofault 连读 68 个引脚，结果整机被看门狗复位 ——

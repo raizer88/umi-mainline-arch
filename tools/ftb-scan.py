@@ -2,7 +2,7 @@
 """List and extract every ST FTS .ftb blob inside a binary image (boot.img etc.)."""
 import sys, struct, hashlib, os
 
-MAGIC = bytes.fromhex("55aa55aa010000003639")
+MAGIC = bytes.fromhex("55aa55aa01000000")
 
 def u32(d, o):
     return struct.unpack_from("<I", d, o)[0]
@@ -31,7 +31,8 @@ def main():
               f"org={'/'.join(str(x) for x in org)} {'OK' if ok else 'BAD'}")
         if outdir and ok:
             blob = d[j:j + total]
-            name = os.path.join(outdir, f"st_fts_j2_fw{fw:04X}_cfg{cfg:08X}.ftb")
+            name = os.path.join(outdir,
+                                f"st_fts_0x{j:X}_fw{fw:04X}_cfg{cfg:08X}.ftb")
             open(name, "wb").write(blob)
             print(f"        -> {name} {total} B md5={hashlib.md5(blob).hexdigest()}")
     print(f"  {n} blob(s)")

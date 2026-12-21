@@ -31,12 +31,33 @@ if [ -x "$HOME/.cargo/bin/rustc" ]; then
 	echo "== rustup 已存在: $($HOME/.cargo/bin/rustc --version)"
 else
 	echo "== 安装 rustup（minimal profile）"
+	ARCH=$(uname -m)
+	case "$ARCH" in
+		x86_64) RUSTUP_TARGET=x86_64-unknown-linux-musl ;;
+		i686|i386) RUSTUP_TARGET=i686-unknown-linux-musl ;;
+		aarch64|arm64) RUSTUP_TARGET=aarch64-unknown-linux-musl ;;
+		armv7l) RUSTUP_TARGET=armv7-unknown-linux-musleabihf ;;
+		*) echo "!! 不支持的架构: $ARCH"; exit 1 ;;
+	esac
+	URL="https://static.rust-lang.org/rustup/dist/$RUSTUP_TARGET/rustup-init"
 	if command -v curl >/dev/null 2>&1; then
-		curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+		curl --proto '=https' --tlsv1.2 -sSf "$URL" -o /tmp/rustup-init
+		curl --proto '=https' --tlsv1.2 -sSf "$URL.sha256" -o /tmp/rustup-init.sha256
 	else
-		wget -q https://sh.rustup.rs -O /tmp/rustup-init.sh
+		wget -q "$URL" -O /tmp/rustup-init
+		wget -q "$URL.sha256" -O /tmp/rustup-init.sha256
 	fi
-	sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none --no-modify-path
+	WANT=$(awk '{print $1}' /tmp/rustup-init.sha256)
+	GOT=$(sha256sum /tmp/rustup-init | awk '{print $1}')
+	if [ -z "$WANT" ] || [ "$WANT" != "$GOT" ]; then
+		echo "!! rustup-init 校验失败（期望 $WANT，实际 $GOT），中止"
+		rm -f /tmp/rustup-init /tmp/rustup-init.sha256
+		exit 1
+	fi
+	echo "   OK  sha256 校验通过"
+	chmod +x /tmp/rustup-init
+	/tmp/rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+	rm -f /tmp/rustup-init /tmp/rustup-init.sha256
 fi
 
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -61,8 +82,11 @@ else
 fi
 
 echo ""
-echo "== 以后编译内核前，先让环境里带上 rust："
-echo "     export PATH=\$HOME/.cargo/bin:\$PATH"
+echo "== 注意：上面用了 --no-modify-path，PATH 只在本脚本/当前会话有效，不会写进 shell 配置。"
+echo "== 想长期生效，把下面几行加进 ~/.bashrc 或 ~/.profile，再开新 shell："
+echo "     export PATH=\"\$HOME/.cargo/bin:\$PATH\""
+echo "     export RUSTUP_HOME=\"\$HOME/.rustup\""
+echo "     export CARGO_HOME=\"\$HOME/.cargo\""
 echo "     export RUST_LIB_SRC=$LIB        # 如果内核没自动找到才需要"
 echo ""
 echo "== 然后跑： scripts/enable-panic-qr.sh"

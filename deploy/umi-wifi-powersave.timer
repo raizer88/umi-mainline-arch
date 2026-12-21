@@ -7,6 +7,9 @@ Description=Disable WiFi power save 120 seconds after boot on umi
 # WiFi association itself is driven by umi-wpa-late.timer at 90 s. 120 s means
 # the interface exists and the link is up.
 OnBootSec=120s
+# Keep retrying: if wlan0/ath11k is not there yet at 120 s the service fails
+# once and must be triggered again instead of leaving power save on forever.
+OnUnitActiveSec=120s
 Unit=umi-wifi-powersave.service
 
 [Install]

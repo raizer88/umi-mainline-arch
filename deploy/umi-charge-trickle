@@ -55,7 +55,7 @@ LOW="${LOW:-70}"
 PERIOD="${PERIOD_SEC:-60}"
 ON="${ON_SEC:-10}"
 
-CHARGER=/sys/class/power_supply/pm8150b-charger/charging_enabled
+CHARGER=/sys/class/power_supply/pm8150b_charger/charging_enabled
 BATTERY=/sys/class/power_supply/qcom-battery/capacity
 
 # Stato solo per il dedup dei log di errore, mai per il controllo: la fase del

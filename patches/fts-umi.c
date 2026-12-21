@@ -73,6 +73,7 @@
 #include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 
 /* FTI op codes (fts_521/fts_lib/ftsHardware.h) */
 #define FTS_CMD_HW_REG		0xfa	/* read and write share the op code */
@@ -123,10 +124,6 @@
  * LOAD_SYS_INFO and only means anything after the 0x06 selector.
  */
 #define FTS_LOAD_SYS_INFO	0x01
-#define FTS_LOAD_SYNC_FRAME_RAW	0x30
-#define FTS_LOAD_SYNC_FRAME_FLT	0x31
-#define FTS_LOAD_SYNC_FRAME_BASE 0x32
-#define FTS_LOAD_SYNC_FRAME_STR	0x33
 
 /*
  * The framebuffer lives at address 0 of the *16 bit* address space and is
@@ -151,7 +148,6 @@
 #define ADDR_CRC		0x20000078u
 
 #define SYSTEM_RESET_VALUE	0x80
-#define IER_ENABLE		0x41
 #define IER_DISABLE		0x00
 
 /* Scan modes and the multi touch scan mask */
@@ -166,8 +162,6 @@
 #define FTS_EV_MOTION		0x23
 #define FTS_EV_LEAVE		0x33
 #define FTS_EV_STATUS		0x43
-#define FTS_EV_USER_REPORT	0x53
-#define FTS_EV_DEBUG		0xe3
 #define FTS_EV_ERROR		0xf3
 
 #define FTS_EVENT_SIZE		8
@@ -202,6 +196,7 @@ struct fts_data {
 	bool scanning;
 	bool irq_on;
 	bool awake;
+	u8 panel_init_done;	/* bit per tipo: A4 00 02 / A4 00 03 già inviati */
 	/* panel geometry and frame addresses, filled in from the FW sys info */
 	u16 tx;
 	u16 rx;
@@ -478,10 +473,10 @@ static void fts_read_sysinfo(struct fts_data *ts)
 	}
 
 	dev_info(ts->dev,
-		 "sysinfo count %u fw %04x cfg %04x cx %04x afe %02x/%02x/%02x\n",
+		 "sysinfo count %u fw %04x cfg %04x pid %04x cx %04x afe %02x/%02x/%02x\n",
 		 d[2] | (d[3] << 8), d[16] | (d[17] << 8),
-		 d[22] | (d[23] << 8), d[24] | (d[25] << 8),
-		 d[28], d[29], d[30]);
+		 d[20] | (d[21] << 8), d[22] | (d[23] << 8),
+		 d[24] | (d[25] << 8), d[28], d[29], d[30]);
 
 	ts->tx = d[84];
 	ts->rx = d[85];
@@ -578,12 +573,58 @@ static int fts_flush_fifo(struct fts_data *ts)
  * configuration expects never brings the analog front end up, which is why no
  * amount of scan-mode juggling ever produced a touch event.
  */
+/*
+ * One A4 00 <type> per type, per power-on.
+ *
+ * PANEL_INIT (0x02) and FULL_INIT (0x03) reload different areas, so a single
+ * boolean would let whichever came first hide the other: a second PANEL_INIT
+ * must be suppressed (it left the command mode AMOLED dark in the earlier
+ * rounds), but suppressing the first FULL_INIT just because a PANEL_INIT had
+ * already run would silently skip an initialisation the panel needs.
+ *
+ * A bit per type keeps both properties.  The mask is cleared in
+ * fts_power_off(): the controller's panel state does not survive a power
+ * cycle, so a fresh power-on must be allowed to send the init again.
+ */
+static bool fts_panel_inited(struct fts_data *ts, u8 type)
+{
+	switch (type) {
+	case FTS_SPECIAL_PANEL_INIT:
+		return !!(ts->panel_init_done & BIT(0));
+	case FTS_SPECIAL_FULL_INIT:
+		return !!(ts->panel_init_done & BIT(1));
+	default:
+		return false;
+	}
+}
+
+static void fts_panel_mark_inited(struct fts_data *ts, u8 type)
+{
+	switch (type) {
+	case FTS_SPECIAL_PANEL_INIT:
+		ts->panel_init_done |= BIT(0);
+		break;
+	case FTS_SPECIAL_FULL_INIT:
+		ts->panel_init_done |= BIT(1);
+		break;
+	default:
+		break;
+	}
+}
+
 static int fts_panel_init(struct fts_data *ts, u8 type)
 {
 	u8 cmd[3] = { FTS_CMD_SYSTEM, FTS_SYS_CMD_SPECIAL, type };
 	u8 req[3] = { FTS_CMD_SYSTEM, FTS_SYS_CMD_LOAD_DATA, FTS_LOAD_SYS_INFO };
 	u8 ev[FTS_EVENT_SIZE];
 	int ret, i, ready = 0;
+
+	if (fts_panel_inited(ts, type)) {
+		dev_info(ts->dev,
+			 "panel init %02x: already sent since power-on, skipped\n",
+			 type);
+		return 0;
+	}
 
 	/* 1. fts_system_reset(): toggle reset, then wait for the 0x03 event */
 	if (ts->reset) {
@@ -600,6 +641,9 @@ static int fts_panel_init(struct fts_data *ts, u8 type)
 		}
 		msleep(10);
 	}
+
+	if (!ready)
+		return -ETIMEDOUT;
 	dev_info(ts->dev, "panel init: controller %s after %d ms\n",
 		 ready ? "ready" : "NOT ready", i * 10);
 
@@ -620,6 +664,9 @@ static int fts_panel_init(struct fts_data *ts, u8 type)
 
 	msleep(100);
 	fts_read_sysinfo(ts);
+
+	/* the panel area is reloaded: a second A4 00 <type> is skipped */
+	fts_panel_mark_inited(ts, type);
 
 	/* IER is left alone here too, same as everywhere else in this driver */
 	return 0;
@@ -819,6 +866,16 @@ static int fts_soft_reset(struct fts_data *ts)
 	if (ret)
 		return ret;
 
+	/*
+	 * The controller has just lost its panel state, and it did so without
+	 * going through fts_power_off().  Drop the per-type "already
+	 * initialised" bits here, immediately after the reset went out, and
+	 * not at the end of the function: a timeout in the wait below must not
+	 * leave a controller that forgot everything while the mask still
+	 * claims the init was sent.
+	 */
+	ts->panel_init_done = 0;
+
 	for (i = 0; i < 30; i++) {
 		msleep(10);
 		if (!fts_read_one_event(ts, ev) &&
@@ -827,6 +884,9 @@ static int fts_soft_reset(struct fts_data *ts)
 			break;
 		}
 	}
+
+	if (!ready)
+		return -ETIMEDOUT;
 	dev_info(ts->dev, "soft reset: controller %s after %d ms\n",
 		 ready ? "ready" : "NOT ready", (i + 1) * 10);
 
@@ -988,7 +1048,15 @@ static irqreturn_t fts_irq_thread(int irq, void *data)
 			dev_err(ts->dev,
 				"bus is not answering, disabling irq %d\n",
 				ts->irq);
+			/*
+			 * The thread owns the irq state: disable_irq_nosync()
+			 * bumps the depth right here, so the flag has to go
+			 * down with it.  Otherwise "enable 0" sees irq_on
+			 * still true, calls disable_irq() on an already
+			 * disabled line and the depth never comes back.
+			 */
 			disable_irq_nosync(ts->irq);
+			ts->irq_on = false;
 		}
 	} else {
 		ts->err_count = 0;
@@ -1082,6 +1150,18 @@ static int fts_power_on(struct fts_data *ts)
 			break;
 		}
 		msleep(10);
+	}
+
+	if (!ready) {
+		/*
+		 * Roll the rails back before reporting the timeout.  powered is
+		 * still false here, so fts_power_off() would skip the
+		 * regulators and the next enable would take a second reference
+		 * on both of them.  avdd first, then vdd, like fts_power_off().
+		 */
+		regulator_disable(ts->supplies[0].consumer);	/* avdd */
+		regulator_disable(ts->supplies[1].consumer);	/* vdd */
+		return -ETIMEDOUT;
 	}
 	dev_info(ts->dev, "controller %s after %d ms\n",
 		 ready ? "ready" : "NOT ready", i * 10);
@@ -1245,6 +1325,9 @@ static void fts_power_off(struct fts_data *ts)
 	}
 
 	ts->awake = false;
+
+	/* the rails are gone: the next power-on may send the panel init again */
+	ts->panel_init_done = 0;
 }
 
 /*
@@ -1341,8 +1424,10 @@ static ssize_t fts_cmd_store(struct device *dev, struct device_attribute *attr,
 		/* x <byte> [<byte>...] <readlen>: write, then read */
 		int wlen = nvals - 1, rdlen = vals[nvals - 1];
 
-		if (wlen < 1)
+		if (wlen < 1) {
+			mutex_unlock(&ts->lock);
 			return -EINVAL;
+		}
 		if (rdlen < 1 || rdlen > (int)sizeof(in))
 			rdlen = sizeof(in);
 		if (wlen > (int)sizeof(out))
@@ -1547,7 +1632,7 @@ static ssize_t fts_enable_store(struct device *dev,
 	 * nothing to read; now that it samples, it is the difference between
 	 * working touch and a console that crawls.
 	 */
-	if (kick) {
+	if (kick && !ts->irq_on) {
 		enable_irq(ts->irq);
 		ts->irq_on = true;
 	}
@@ -1627,12 +1712,41 @@ static ssize_t fts_dbg_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR(dbg, 0200, NULL, fts_dbg_store);
 
+static struct attribute *fts_attrs[] = {
+	&dev_attr_cmd.attr,
+	&dev_attr_enable.attr,
+	&dev_attr_frame.attr,
+	&dev_attr_dbg.attr,
+	&dev_attr_raw.attr,
+	NULL,
+};
+
+static const struct attribute_group fts_attr_group = {
+	.attrs = fts_attrs,
+};
+
+extern int umi_panel_ready;
+
+static void fts_probe_cleanup(struct device *dev, struct fts_data *ts)
+{
+	device_remove_group(dev, &fts_attr_group);
+	devm_free_irq(dev, ts->irq, ts);
+	input_unregister_device(ts->input);
+}
+
 static int fts_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct fts_data *ts;
 	u32 addr = 0x49;
 	int ret;
+
+	/*
+	 * The panel drives VCOM/ELVSS; until its probe has finished the
+	 * controller would start against an unstable panel (docs/TOUCH.md).
+	 */
+	if (!READ_ONCE(umi_panel_ready))
+		return -EPROBE_DEFER;
 
 	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
 	if (!ts)
@@ -1677,8 +1791,8 @@ static int fts_probe(struct platform_device *pdev)
 	ts->input->id.bustype = BUS_I2C;
 	ts->input->dev.parent = dev;
 
-	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, 1080, 0, 0);
-	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, 2340, 0, 0);
+	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, 1079, 0, 0);
+	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, 2339, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_TOUCH_MINOR, 0, 255, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_PRESSURE, 0, 255 * 255, 0, 0);
@@ -1707,18 +1821,20 @@ static int fts_probe(struct platform_device *pdev)
 	ret = devm_request_threaded_irq(dev, ts->irq, NULL, fts_irq_thread,
 					IRQF_TRIGGER_LOW | IRQF_ONESHOT,
 					"fts-umi", ts);
-	if (ret)
+	if (ret) {
+		input_unregister_device(ts->input);
 		return dev_err_probe(dev, ret, "failed to request irq %d\n",
 				     ts->irq);
+	}
 	disable_irq(ts->irq);
 
 	INIT_DELAYED_WORK(&ts->poll_work, fts_poll_work);
 
-	device_create_file(dev, &dev_attr_cmd);
-	device_create_file(dev, &dev_attr_enable);
-	device_create_file(dev, &dev_attr_frame);
-	device_create_file(dev, &dev_attr_dbg);
-	device_create_file(dev, &dev_attr_raw);
+	ret = device_add_group(dev, &fts_attr_group);
+	if (ret) {
+		fts_probe_cleanup(dev, ts);
+		return dev_err_probe(dev, ret, "failed to create sysfs files\n");
+	}
 
 	dev_info(dev, "%ux%u, %d slots, irq %d\n",
 		 ts->prop.max_x + 1, ts->prop.max_y + 1, FTS_MAX_FINGERS,
@@ -1730,6 +1846,8 @@ static int fts_probe(struct platform_device *pdev)
 static void fts_remove(struct platform_device *pdev)
 {
 	struct fts_data *ts = platform_get_drvdata(pdev);
+
+	device_remove_group(&pdev->dev, &fts_attr_group);
 
 	cancel_delayed_work_sync(&ts->poll_work);
 
@@ -1749,6 +1867,11 @@ static int fts_suspend(struct device *dev)
 
 	cancel_delayed_work_sync(&ts->poll_work);
 
+	if (ts->irq_on) {
+		disable_irq(ts->irq);
+		ts->irq_on = false;
+	}
+
 	mutex_lock(&ts->lock);
 	if (ts->awake) {
 		fts_set_scan_mode(ts, FTS_SCAN_MODE_ACTIVE, 0x00);
@@ -1765,14 +1888,14 @@ static int fts_resume(struct device *dev)
 	int ret = 0;
 
 	mutex_lock(&ts->lock);
-	if (ts->powered) {
-		ret = fts_power_on(ts);
+	if (ts->powered && ts->scanning && !ts->awake) {
+		ret = fts_set_scan_mode(ts, FTS_SCAN_MODE_ACTIVE, FTS_SCAN_MT);
 		if (!ret)
 			ts->awake = true;
 	}
 	mutex_unlock(&ts->lock);
 
-	if (ts->scanning) {
+	if (!ret && ts->scanning && !ts->irq_on) {
 		enable_irq(ts->irq);
 		ts->irq_on = true;
 		schedule_delayed_work(&ts->poll_work,

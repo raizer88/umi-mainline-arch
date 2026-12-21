@@ -114,12 +114,20 @@
 #include "sm8250-xiaomi-umi-audio.dtsi"
 
 /* ------------------------------------------------------------ GPIO 保留区
- * 作者只保留 28-31 和 40-43。NORTH tile（20/21/79/81 所在）**全部放开**。
- * 这正是他那边 WiFi 能起来的前提。
+ * 沿用 common 的保留段，只放开真正在用的引脚：20/21（BT/WiFi）、68（bq25970）、
+ * 79-81（PCIe PERST#/CLKREQ#/WAKE#）、112-114（CS35L41 IRQ/reset）、
+ * 119-120（qup_i2c3_default, CS35L41）、124。其余未用 NORTH/
+ * 其他 tile 引脚继续保留，
+ * 避免 gpiolib 初始化时读未用 pin 触发不可恢复的 SError。
+ * GPIO80 不能保留：pcie0_default_state 把它 mux 到 pci_e0（CLKREQ#）；riservarlo
+ *  fa fallire pinctrl-0 con -EINVAL e quindi il probe di qcom-pcie.
+ * GPIO119/120 non si possono riservare: qup_i2c3_default li usa per il bus i2c3
+ * degli amplificatori CS35L41; riservarli fa fallire il probe e manca la
+ * scheda audio sm8250.
  */
 &tlmm {
 	/delete-property/ gpio-reserved-ranges;
-	gpio-reserved-ranges = <28 4>, <40 4>;
+	gpio-reserved-ranges = <4 8>, <13 7>, <22 2>, <28 4>, <40 4>, <66 2>, <77 2>, <82 3>, <92 20>, <115 4>, <121 3>;
 
 	bt_default_state: bt-default-state {
 		pins = "gpio21";
@@ -137,17 +145,10 @@
 		bias-pull-up;
 	};
 
-	/* 下游 DT 里有 qcom,sw-ctrl-gpio = <&tlmm 124>，cnss2 驱动只在
-	 * PCIe link 恢复失败时把它当前电平打印出来做诊断，从来没主动写过。
-	 * 既然 20/79/81 都验证可访问了，顺手把 124 也当开关试一把：
-	 * 如果它是射频/电源的第三道门，这里拉高就可能让链路起来。
-	 * 124 是 <92 33> 范围的最后一个引脚，已改成 <92 32> 单独放出。*/
-	sw_ctrl_hog: sw-ctrl-hog {
-		gpio-hog;
-		gpios = <124 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "sw-ctrl";
-	};
+	/* GPIO124（下游 qcom,sw-ctrl-gpio）功能仍未知：下游 cnss2 只在
+	 * PCIe link 恢复失败时读/打印其电平做诊断，从不主动驱动它。
+	 * 不要再用 hog 把它永久拉高并独占——任何后续合法 consumer
+	 * 都会 -EBUSY（见下面 WLAN_EN 的教训）。待引脚功能明确后再加。 */
 
 	/* ★★ 这里**不再**用 gpio-hog 去抢 WLAN_EN。
 	 *
@@ -207,18 +208,10 @@
 		compatible = "pci17cb,1101";
 		reg = <0x10000 0x0 0x0 0x0 0x0>;
 
-		/*
-		 * 固定 MAC：不打这个属性时，卡片固件每次开机都会现生成一个
-		 * （实测 00:03:7f:12:e7:e7 / 89:89 / 19:19 / a5:a5 / 9c:9c），
-		 * 路由器的转发/MAC 绑定规则就没法用。
-		 *
-		 * ath11k 在 ath11k_mac_register() 里会调
-		 * device_get_mac_address(ab->dev, mac_addr)，只要这个属性存在就
-		 * 会优先用它——QCA6390 是单 radio，ab->pdevs_macaddr_valid 永远
-		 * 为 false（那一支要求 num_radios > 1），所以 DT 的值一定生效。
-		 *
-		 * 换 MAC 时只改这一行，然后重打包 boot.img。
-		 */
+		/* MAC fisso misurato su questa unità, stabile tra i boot: senza
+		 * questa property il firmware QCA6390 ne genera uno nuovo a ogni
+		 * avvio. Il DTB è condiviso: su più unità dello stesso DTB va
+		 * spostato in un overlay per-unità. */
 		local-mac-address = [00 03 7f 12 a4 a4];
 
 		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;

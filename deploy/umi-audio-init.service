@@ -1,13 +1,11 @@
 [Unit]
-Description=Mi 10 audio init (ADSP, q6 modules, routing, CS35L41 levels)
+Description=Mi 10 audio init (ADSP, q6 modules, routing)
 After=sound.target
 ConditionPathExists=/proc/asound/cards
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-Environment=DIGITAL_PCT=100
-Environment=ANALOG_PCT=100
 ExecStart=/usr/local/sbin/umi-audio-init
 StandardOutput=journal
 StandardError=journal

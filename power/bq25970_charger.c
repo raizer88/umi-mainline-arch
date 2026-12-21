@@ -60,6 +60,9 @@ enum {
 #define BQ25970_ROLE_STDALONE   0
 #define BQ25970_ROLE_SLAVE	1
 #define BQ25970_ROLE_MASTER	2
+#define BQ2597X_CHARGE_RETRY_MS	5000
+#define BQ2597X_ONLINE_RETRY_MS	1000
+#define BQ2597X_ONLINE_RETRY_MAX_MS	30000
 
 enum {
 	BQ25970_STDALONE,
@@ -137,7 +140,7 @@ static int bq2597x_mode_data[] = {
 #define IBAT_REG_STATUS_SHIFT			1
 
 #define VBAT_REG_STATUS_MASK		(1 << VBAT_REG_STATUS_SHIFT)
-#define IBAT_REG_STATUS_MASK		(1 << VBAT_REG_STATUS_SHIFT)
+#define IBAT_REG_STATUS_MASK		(1 << IBAT_REG_STATUS_SHIFT)
 
 #define bq_err(fmt, ...)								\
 do {											\
@@ -303,9 +306,6 @@ struct bq2597x {
 
 	struct bq2597x_cfg *cfg;
 
-	int skip_writes;
-	int skip_reads;
-
 	struct bq2597x_platform_data *platform_data;
 
 	struct delayed_work monitor_work;
@@ -318,7 +318,8 @@ struct bq2597x {
 	struct power_supply *typec_psy;
 
     struct notifier_block nb;
-    //struct delayed_work status_changed_work;
+	struct delayed_work status_changed_work;
+	unsigned int online_retry_delay_ms;
 };
 
 static int bq2597x_set_acovp_th(struct bq2597x *bq, int threshold);
@@ -357,11 +358,6 @@ static int bq2597x_read_byte(struct bq2597x *bq, u8 reg, u8 *data)
 {
 	int ret;
 
-	if (bq->skip_reads) {
-		*data = 0;
-		return 0;
-	}
-
 	mutex_lock(&bq->i2c_rw_lock);
 	ret = __bq2597x_read_byte(bq, reg, data);
 	mutex_unlock(&bq->i2c_rw_lock);
@@ -372,9 +368,6 @@ static int bq2597x_read_byte(struct bq2597x *bq, u8 reg, u8 *data)
 static int bq2597x_write_byte(struct bq2597x *bq, u8 reg, u8 data)
 {
 	int ret;
-
-	if (bq->skip_writes)
-		return 0;
 
 	mutex_lock(&bq->i2c_rw_lock);
 	ret = __bq2597x_write_byte(bq, reg, data);
@@ -388,9 +381,6 @@ static int bq2597x_update_bits(struct bq2597x *bq, u8 reg,
 {
 	int ret;
 	u8 tmp;
-
-	if (bq->skip_reads || bq->skip_writes)
-		return 0;
 
 	mutex_lock(&bq->i2c_rw_lock);
 	ret = __bq2597x_read_byte(bq, reg, &tmp);
@@ -440,6 +430,32 @@ static int bq2597x_check_charge_enabled(struct bq2597x *bq, bool *enabled)
 	return ret;
 }
 
+static void bq2597x_update_charge_enable(struct bq2597x *bq, bool enable)
+{
+	bool enabled = false;
+	int ret, check_ret;
+
+	ret = bq2597x_enable_charge(bq, enable);
+	if (ret)
+		bq_err("failed to %s charge: %d\n",
+		       enable ? "enable" : "disable", ret);
+
+	check_ret = bq2597x_check_charge_enabled(bq, &enabled);
+	if (check_ret) {
+		bq_err("failed to read charge enable state: %d\n", check_ret);
+		if (!ret)
+			ret = check_ret;
+	} else {
+		mutex_lock(&bq->charging_disable_lock);
+		bq->charge_enabled = enabled;
+		mutex_unlock(&bq->charging_disable_lock);
+	}
+
+	if (ret)
+		schedule_delayed_work(&bq->status_changed_work,
+				      msecs_to_jiffies(BQ2597X_CHARGE_RETRY_MS));
+}
+
 static int bq2597x_enable_wdt(struct bq2597x *bq, bool enable)
 {
 	int ret;
@@ -481,6 +497,9 @@ static int bq2597x_set_batovp_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_BAT_OVP_BASE)
 		threshold = BQ2597X_BAT_OVP_BASE;
+	if (threshold > BQ2597X_BAT_OVP_BASE +
+	    BQ2597X_BAT_OVP_MASK * BQ2597X_BAT_OVP_LSB)
+		return -EINVAL;
 
 	val = (threshold - BQ2597X_BAT_OVP_BASE) / BQ2597X_BAT_OVP_LSB;
 
@@ -515,6 +534,9 @@ static int bq2597x_set_batovp_alarm_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_BAT_OVP_ALM_BASE)
 		threshold = BQ2597X_BAT_OVP_ALM_BASE;
+	if (threshold > BQ2597X_BAT_OVP_ALM_BASE +
+	    BQ2597X_BAT_OVP_ALM_MASK * BQ2597X_BAT_OVP_ALM_LSB)
+		return -EINVAL;
 
 	val = (threshold - BQ2597X_BAT_OVP_ALM_BASE) / BQ2597X_BAT_OVP_ALM_LSB;
 
@@ -549,6 +571,9 @@ static int bq2597x_set_batocp_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_BAT_OCP_BASE)
 		threshold = BQ2597X_BAT_OCP_BASE;
+	if (threshold > BQ2597X_BAT_OCP_BASE +
+	    BQ2597X_BAT_OCP_MASK * BQ2597X_BAT_OCP_LSB)
+		return -EINVAL;
 
 	val = (threshold - BQ2597X_BAT_OCP_BASE) / BQ2597X_BAT_OCP_LSB;
 
@@ -583,6 +608,9 @@ static int bq2597x_set_batocp_alarm_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_BAT_OCP_ALM_BASE)
 		threshold = BQ2597X_BAT_OCP_ALM_BASE;
+	if (threshold > BQ2597X_BAT_OCP_ALM_BASE +
+	    BQ2597X_BAT_OCP_ALM_MASK * BQ2597X_BAT_OCP_ALM_LSB)
+		return -EINVAL;
 
 	val = (threshold - BQ2597X_BAT_OCP_ALM_BASE) / BQ2597X_BAT_OCP_ALM_LSB;
 
@@ -601,6 +629,9 @@ static int bq2597x_set_busovp_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_BUS_OVP_BASE)
 		threshold = BQ2597X_BUS_OVP_BASE;
+	if (threshold > BQ2597X_BUS_OVP_BASE +
+	    BQ2597X_BUS_OVP_MASK * BQ2597X_BUS_OVP_LSB)
+		return -EINVAL;
 
 	val = (threshold - BQ2597X_BUS_OVP_BASE) / BQ2597X_BUS_OVP_LSB;
 
@@ -635,6 +666,9 @@ static int bq2597x_set_busovp_alarm_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_BUS_OVP_ALM_BASE)
 		threshold = BQ2597X_BUS_OVP_ALM_BASE;
+	if (threshold > BQ2597X_BUS_OVP_ALM_BASE +
+	    BQ2597X_BUS_OVP_ALM_MASK * BQ2597X_BUS_OVP_ALM_LSB)
+		return -EINVAL;
 
 	val = (threshold - BQ2597X_BUS_OVP_ALM_BASE) / BQ2597X_BUS_OVP_ALM_LSB;
 
@@ -670,6 +704,9 @@ static int bq2597x_set_busocp_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_BUS_OCP_BASE)
 		threshold = BQ2597X_BUS_OCP_BASE;
+	if (threshold > BQ2597X_BUS_OCP_BASE +
+	    BQ2597X_BUS_OCP_MASK * BQ2597X_BUS_OCP_LSB)
+		return -EINVAL;
 
 	val = (threshold - BQ2597X_BUS_OCP_BASE) / BQ2597X_BUS_OCP_LSB;
 
@@ -704,6 +741,9 @@ static int bq2597x_set_busocp_alarm_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_BUS_OCP_ALM_BASE)
 		threshold = BQ2597X_BUS_OCP_ALM_BASE;
+	if (threshold > BQ2597X_BUS_OCP_ALM_BASE +
+	    BQ2597X_BUS_OCP_ALM_MASK * BQ2597X_BUS_OCP_ALM_LSB)
+		return -EINVAL;
 
 	val = (threshold - BQ2597X_BUS_OCP_ALM_BASE) / BQ2597X_BUS_OCP_ALM_LSB;
 
@@ -738,6 +778,9 @@ static int bq2597x_set_batucp_alarm_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_BAT_UCP_ALM_BASE)
 		threshold = BQ2597X_BAT_UCP_ALM_BASE;
+	if (threshold > BQ2597X_BAT_UCP_ALM_BASE +
+	    BQ2597X_BAT_UCP_ALM_MASK * BQ2597X_BAT_UCP_ALM_LSB)
+		return -EINVAL;
 
 	val = (threshold - BQ2597X_BAT_UCP_ALM_BASE) / BQ2597X_BAT_UCP_ALM_LSB;
 
@@ -755,6 +798,10 @@ static int bq2597x_set_acovp_th(struct bq2597x *bq, int threshold)
 
 	if (threshold < BQ2597X_AC_OVP_BASE)
 		threshold = BQ2597X_AC_OVP_BASE;
+	if (threshold > BQ2597X_AC_OVP_BASE +
+	    BQ2597X_AC_OVP_MASK * BQ2597X_AC_OVP_LSB &&
+	    threshold != BQ2597X_AC_OVP_6P5V)
+		return -EINVAL;
 
 	if (threshold == BQ2597X_AC_OVP_6P5V)
 		val = 0x07;
@@ -777,8 +824,10 @@ static int bq2597x_set_vdrop_th(struct bq2597x *bq, int threshold)
 
 	if (threshold == 300)
 		val = BQ2597X_VDROP_THRESHOLD_300MV;
-	else
+	else if (threshold == 400)
 		val = BQ2597X_VDROP_THRESHOLD_400MV;
+	else
+		return -EINVAL;
 
 	val <<= BQ2597X_VDROP_THRESHOLD_SET_SHIFT;
 
@@ -889,6 +938,11 @@ static int bq2597x_set_die_therm_th(struct bq2597x *bq, u8 threshold)
 	int ret;
 	u8 val;
 
+	if (threshold < BQ2597X_TDIE_ALM_BASE ||
+	    threshold > BQ2597X_TDIE_ALM_BASE +
+	    BQ2597X_TDIE_ALM_MASK / BQ2597X_TDIE_ALM_LSB)
+		return -EINVAL;
+
 	/*BE careful, LSB is here is 1/LSB, so we use multiply here*/
 	val = (threshold - BQ2597X_TDIE_ALM_BASE) * BQ2597X_TDIE_ALM_LSB;
 	val <<= BQ2597X_TDIE_ALM_SHIFT;
@@ -929,7 +983,7 @@ static int bq2597x_set_adc_average(struct bq2597x *bq, bool avg)
 
 	ret = bq2597x_update_bits(bq, BQ2597X_REG_14,
 				BQ2597X_ADC_AVG_MASK, val);
-	return 0;
+	return ret;
 }
 
 static int bq2597x_set_adc_scanrate(struct bq2597x *bq, bool oneshot)
@@ -945,7 +999,7 @@ static int bq2597x_set_adc_scanrate(struct bq2597x *bq, bool oneshot)
 	val <<= BQ2597X_ADC_RATE_SHIFT;
 
 	ret = bq2597x_update_bits(bq, BQ2597X_REG_14,
-				BQ2597X_ADC_EN_MASK, val);
+				BQ2597X_ADC_RATE_MASK, val);
 	return ret;
 }
 
@@ -976,7 +1030,7 @@ static int bq2597x_set_adc_scan(struct bq2597x *bq, int channel, bool enable)
 	u8 shift;
 	u8 val;
 
-	if (channel > ADC_MAX_NUM)
+	if (channel >= ADC_MAX_NUM)
 		return -EINVAL;
 
 	if (channel == ADC_IBUS) {
@@ -1177,7 +1231,7 @@ static int bq2597x_set_ibat_reg_th(struct bq2597x *bq, int th_ma)
 	else if (th_ma == 500)
 		val = BQ2597X_IBAT_REG_500MA;
 	else
-		val = BQ2597X_IBAT_REG_500MA;
+		return -EINVAL;
 
 	val <<= BQ2597X_IBAT_REG_SHIFT;
 	ret = bq2597x_update_bits(bq, BQ2597X_REG_2C,
@@ -1200,7 +1254,7 @@ static int bq2597x_set_vbat_reg_th(struct bq2597x *bq, int th_mv)
 	else if (th_mv == 150)
 		val = BQ2597X_VBAT_REG_150MV;
 	else
-		val = BQ2597X_VBAT_REG_200MV;
+		return -EINVAL;
 
 	val <<= BQ2597X_VBAT_REG_SHIFT;
 
@@ -1246,13 +1300,27 @@ static int bq2597x_detect_device(struct bq2597x *bq)
 		bq->part_no = (data & BQ2597X_DEV_ID_MASK);
 		bq->part_no >>= BQ2597X_DEV_ID_SHIFT;
 
-		pr_err("detect device:%d\n", data);
+		/*
+		 * The comparison below is byte-exact and deliberately unchanged:
+		 * which bits of REG_13 carry the part ID is not established
+		 * (BQ2597X_DEV_ID_MASK is 0x0F but BQ25970_DEVICE_ID is 0x10, and
+		 * 0x51 & 0x0F == 0x01), so masking today would silently change
+		 * which chip is detected — see code-review/domande/nuove-8.md.
+		 * One info line per probe: the raw byte is the datum that
+		 * decision needs, and part_no is already the masked value
+		 * (BQ2597X_DEV_ID_SHIFT is 0), so printing it twice adds nothing.
+		 */
+		dev_info(bq->dev, "ID: raw=0x%02x part=%u\n", data, bq->part_no);
 		if (data == SC8551_DEVICE_ID || data == SC8551A_DEVICE_ID)
 			bq->chip_vendor = SC8551;
 		else if (data == BQ25968_DEV_ID)
 			bq->chip_vendor = BQ25968;
-		else
+		else if (data == BQ25970_DEVICE_ID)
 			bq->chip_vendor = BQ25970;
+		else {
+			pr_err("unknown device id:0x%02x\n", data);
+			return -ENODEV;
+		}
 	}
 
 	return ret;
@@ -1304,18 +1372,21 @@ static int bq2597x_parse_dt(struct bq2597x *bq, struct device *dev)
 		bq_err("failed to read bat-ovp-alarm-threshold\n");
 		return ret;
 	}
-	/*ret = of_property_read_u32(np, "ti,bq2597x,bat-ocp-threshold",
+	ret = of_property_read_u32(np, "ti,bq2597x,bat-ocp-threshold",
 			&bq->cfg->bat_ocp_th);
 	if (ret) {
-		bq_err("failed to read bat-ocp-threshold\n");
-		return ret;
+		/* missing DT property: use an explicit safe default */
+		bq->cfg->bat_ocp_th = 8000;
+		bq_err("bat-ocp-threshold missing, using %dmA\n",
+				bq->cfg->bat_ocp_th);
 	}
 	ret = of_property_read_u32(np, "ti,bq2597x,bat-ocp-alarm-threshold",
 			&bq->cfg->bat_ocp_alm_th);
 	if (ret) {
-		bq_err("failed to read bat-ocp-alarm-threshold\n");
-		return ret;
-	}*/
+		bq->cfg->bat_ocp_alm_th = 7000;
+		bq_err("bat-ocp-alarm-threshold missing, using %dmA\n",
+				bq->cfg->bat_ocp_alm_th);
+	}
 	ret = of_property_read_u32(np, "ti,bq2597x,bus-ovp-threshold",
 			&bq->cfg->bus_ovp_th);
 	if (ret) {
@@ -1340,12 +1411,14 @@ static int bq2597x_parse_dt(struct bq2597x *bq, struct device *dev)
 		bq_err("failed to read bus-ocp-alarm-threshold\n");
 		return ret;
 	}
-	/*ret = of_property_read_u32(np, "ti,bq2597x,bat-ucp-alarm-threshold",
+	ret = of_property_read_u32(np, "ti,bq2597x,bat-ucp-alarm-threshold",
 			&bq->cfg->bat_ucp_alm_th);
 	if (ret) {
-		bq_err("failed to read bat-ucp-alarm-threshold\n");
-		return ret;
-	}*/
+		/* missing DT property: use an explicit safe default */
+		bq->cfg->bat_ucp_alm_th = 3000;
+		bq_err("bat-ucp-alarm-threshold missing, using %dmA\n",
+				bq->cfg->bat_ucp_alm_th);
+	}
 	ret = of_property_read_u32(np, "ti,bq2597x,bat-therm-threshold",
 			&bq->cfg->bat_therm_th);
 	if (ret) {
@@ -1381,150 +1454,192 @@ static int bq2597x_parse_dt(struct bq2597x *bq, struct device *dev)
 		}
 	}
 
-	/*ret = of_property_read_u32(np, "ti,bq2597x,sense-resistor-mohm",
+	ret = of_property_read_u32(np, "ti,bq2597x,sense-resistor-mohm",
 			&bq->cfg->sense_r_mohm);
 	if (ret) {
-		bq_err("failed to read sense-resistor-mohm\n");
-		return ret;
-	}*/
+		/* missing DT property: most boards use a 2mOhm sense resistor */
+		bq->cfg->sense_r_mohm = 2;
+		bq_err("sense-resistor-mohm missing, using %dmOhm\n",
+				bq->cfg->sense_r_mohm);
+	}
 
 
 	return 0;
+}
+
+static int bq2597x_track_err(int *first_err, int ret)
+{
+	if (ret && !*first_err)
+		*first_err = ret;
+
+	return ret;
 }
 
 static int bq2597x_init_protection(struct bq2597x *bq)
 {
-	int ret;
+	int ret, first_err = 0;
 
-	ret = bq2597x_enable_batovp(bq, !bq->cfg->bat_ovp_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_batovp(bq, !bq->cfg->bat_ovp_disable));
 	bq_info("%s bat ovp %s\n",
 		bq->cfg->bat_ovp_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_batocp(bq, !bq->cfg->bat_ocp_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_batocp(bq, !bq->cfg->bat_ocp_disable));
 	bq_info("%s bat ocp %s\n",
 		bq->cfg->bat_ocp_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_batovp_alarm(bq, !bq->cfg->bat_ovp_alm_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_batovp_alarm(bq, !bq->cfg->bat_ovp_alm_disable));
 	bq_info("%s bat ovp alarm %s\n",
 		bq->cfg->bat_ovp_alm_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_batocp_alarm(bq, !bq->cfg->bat_ocp_alm_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_batocp_alarm(bq, !bq->cfg->bat_ocp_alm_disable));
 	bq_info("%s bat ocp alarm %s\n",
 		bq->cfg->bat_ocp_alm_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_batucp_alarm(bq, !bq->cfg->bat_ucp_alm_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_batucp_alarm(bq, !bq->cfg->bat_ucp_alm_disable));
 	bq_info("%s bat ocp alarm %s\n",
 		bq->cfg->bat_ucp_alm_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_busovp_alarm(bq, !bq->cfg->bus_ovp_alm_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_busovp_alarm(bq, !bq->cfg->bus_ovp_alm_disable));
 	bq_info("%s bus ovp alarm %s\n",
 		bq->cfg->bus_ovp_alm_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_busocp(bq, !bq->cfg->bus_ocp_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_busocp(bq, !bq->cfg->bus_ocp_disable));
 	bq_info("%s bus ocp %s\n",
 		bq->cfg->bus_ocp_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_busocp_alarm(bq, !bq->cfg->bus_ocp_alm_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_busocp_alarm(bq, !bq->cfg->bus_ocp_alm_disable));
 	bq_info("%s bus ocp alarm %s\n",
 		bq->cfg->bus_ocp_alm_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_bat_therm(bq, !bq->cfg->bat_therm_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_bat_therm(bq, !bq->cfg->bat_therm_disable));
 	bq_info("%s bat therm %s\n",
 		bq->cfg->bat_therm_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_bus_therm(bq, !bq->cfg->bus_therm_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_bus_therm(bq, !bq->cfg->bus_therm_disable));
 	bq_info("%s bus therm %s\n",
 		bq->cfg->bus_therm_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_enable_die_therm(bq, !bq->cfg->die_therm_disable);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_enable_die_therm(bq, !bq->cfg->die_therm_disable));
 	bq_info("%s die therm %s\n",
 		bq->cfg->die_therm_disable ? "disable" : "enable",
 		!ret ? "successfullly" : "failed");
 
-	ret = bq2597x_set_batovp_th(bq, bq->cfg->bat_ovp_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_batovp_th(bq, bq->cfg->bat_ovp_th));
 	bq_info("set bat ovp th %d %s\n", bq->cfg->bat_ovp_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_batovp_alarm_th(bq, bq->cfg->bat_ovp_alm_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_batovp_alarm_th(bq, bq->cfg->bat_ovp_alm_th));
 	bq_info("set bat ovp alarm threshold %d %s\n", bq->cfg->bat_ovp_alm_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_batocp_th(bq, bq->cfg->bat_ocp_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_batocp_th(bq, bq->cfg->bat_ocp_th));
 	bq_info("set bat ocp threshold %d %s\n", bq->cfg->bat_ocp_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_batocp_alarm_th(bq, bq->cfg->bat_ocp_alm_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_batocp_alarm_th(bq, bq->cfg->bat_ocp_alm_th));
 	bq_info("set bat ocp alarm threshold %d %s\n", bq->cfg->bat_ocp_alm_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_busovp_th(bq, bq->cfg->bus_ovp_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_busovp_th(bq, bq->cfg->bus_ovp_th));
 	bq_info("set bus ovp threshold %d %s\n", bq->cfg->bus_ovp_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_busovp_alarm_th(bq, bq->cfg->bus_ovp_alm_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_busovp_alarm_th(bq, bq->cfg->bus_ovp_alm_th));
 	bq_info("set bus ovp alarm threshold %d %s\n", bq->cfg->bus_ovp_alm_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_busocp_th(bq, bq->cfg->bus_ocp_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_busocp_th(bq, bq->cfg->bus_ocp_th));
 	bq_info("set bus ocp threshold %d %s\n", bq->cfg->bus_ocp_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_busocp_alarm_th(bq, bq->cfg->bus_ocp_alm_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_busocp_alarm_th(bq, bq->cfg->bus_ocp_alm_th));
 	bq_info("set bus ocp alarm th %d %s\n", bq->cfg->bus_ocp_alm_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_batucp_alarm_th(bq, bq->cfg->bat_ucp_alm_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_batucp_alarm_th(bq, bq->cfg->bat_ucp_alm_th));
 	bq_info("set bat ucp threshold %d %s\n", bq->cfg->bat_ucp_alm_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_bat_therm_th(bq, bq->cfg->bat_therm_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_bat_therm_th(bq, bq->cfg->bat_therm_th));
 	bq_info("set die therm threshold %d %s\n", bq->cfg->bat_therm_th,
 		!ret ? "successfully" : "failed");
-	ret = bq2597x_set_bus_therm_th(bq, bq->cfg->bus_therm_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_bus_therm_th(bq, bq->cfg->bus_therm_th));
 	bq_info("set bus therm threshold %d %s\n", bq->cfg->bus_therm_th,
 		!ret ? "successfully" : "failed");
-	ret = bq2597x_set_die_therm_th(bq, bq->cfg->die_therm_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_die_therm_th(bq, bq->cfg->die_therm_th));
 	bq_info("set die therm threshold %d %s\n", bq->cfg->die_therm_th,
 		!ret ? "successfully" : "failed");
 
-	ret = bq2597x_set_acovp_th(bq, bq->cfg->ac_ovp_th);
+	ret = bq2597x_track_err(&first_err,
+			bq2597x_set_acovp_th(bq, bq->cfg->ac_ovp_th));
 	bq_info("set ac ovp threshold %d %s\n", bq->cfg->ac_ovp_th,
 		!ret ? "successfully" : "failed");
 
-	return 0;
+	if (first_err)
+		bq_err("protection init failed: %d\n", first_err);
+
+	return first_err;
 }
 
 static int bq2597x_init_adc(struct bq2597x *bq)
 {
-	bq2597x_set_adc_scanrate(bq, false);
-	bq2597x_set_adc_bits(bq, 13);
-	bq2597x_set_adc_average(bq, true);
-	bq2597x_set_adc_scan(bq, ADC_IBUS, true);
-	bq2597x_set_adc_scan(bq, ADC_VBUS, true);
-	bq2597x_set_adc_scan(bq, ADC_VOUT, false);
-	bq2597x_set_adc_scan(bq, ADC_VBAT, true);
-	bq2597x_set_adc_scan(bq, ADC_IBAT, false);
-	bq2597x_set_adc_scan(bq, ADC_TBUS, false);
-	bq2597x_set_adc_scan(bq, ADC_TBAT, false);
-	bq2597x_set_adc_scan(bq, ADC_TDIE, false);
-	bq2597x_set_adc_scan(bq, ADC_VAC, true);
+	int first_err = 0;
+
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scanrate(bq, false));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_bits(bq, 13));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_average(bq, true));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scan(bq, ADC_IBUS, true));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scan(bq, ADC_VBUS, true));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scan(bq, ADC_VOUT, false));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scan(bq, ADC_VBAT, true));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scan(bq, ADC_IBAT, false));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scan(bq, ADC_TBUS, false));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scan(bq, ADC_TBAT, false));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scan(bq, ADC_TDIE, false));
+	bq2597x_track_err(&first_err, bq2597x_set_adc_scan(bq, ADC_VAC, true));
 
 	if (bq->chip_vendor == SC8551)
-		sc8551_init_adc(bq);
+		bq2597x_track_err(&first_err, sc8551_init_adc(bq));
 
-	bq2597x_enable_adc(bq, true);
+	bq2597x_track_err(&first_err, bq2597x_enable_adc(bq, true));
 
-	return 0;
+	if (first_err)
+		bq_err("adc init failed: %d\n", first_err);
+
+	return first_err;
 }
 
 static int bq2597x_init_int_src(struct bq2597x *bq)
@@ -1536,14 +1651,19 @@ static int bq2597x_init_int_src(struct bq2597x *bq)
 	 */
 	ret = bq2597x_set_alarm_int_mask(bq, ADC_DONE
 					| BAT_OCP_ALARM | BAT_UCP_ALARM
-					| BAT_OVP_ALARM);
+					| BAT_OVP_ALARM
+					| BUS_OVP_ALARM | BUS_OCP_ALARM
+					| VBUS_INSERT | VBAT_INSERT);
 	if (ret) {
 		bq_err("failed to set alarm mask:%d\n", ret);
 		return ret;
 	}
 //#if 0
 	ret = bq2597x_set_fault_int_mask(bq,
-			TS_BUS_FAULT | TS_DIE_FAULT | TS_BAT_FAULT | BAT_OCP_FAULT);
+			BAT_OVP_FAULT | BAT_OCP_FAULT
+			| BUS_OVP_FAULT | BUS_OCP_FAULT
+			| TBUS_TBAT_ALARM
+			| TS_BUS_FAULT | TS_DIE_FAULT | TS_BAT_FAULT);
 	if (ret) {
 		bq_err("failed to set fault mask:%d\n", ret);
 		return ret;
@@ -1554,53 +1674,86 @@ static int bq2597x_init_int_src(struct bq2597x *bq)
 
 static int bq2597x_init_regulation(struct bq2597x *bq)
 {
-	bq2597x_set_ibat_reg_th(bq, 200);
-	bq2597x_set_vbat_reg_th(bq, 50);
+	int first_err = 0;
 
-	bq2597x_set_vdrop_deglitch(bq, 5000);
-	bq2597x_set_vdrop_th(bq, 400);
+	bq2597x_track_err(&first_err, bq2597x_set_ibat_reg_th(bq, 200));
+	bq2597x_track_err(&first_err, bq2597x_set_vbat_reg_th(bq, 50));
 
-	bq2597x_enable_regulation(bq, true);
+	bq2597x_track_err(&first_err, bq2597x_set_vdrop_deglitch(bq, 5000));
+	bq2597x_track_err(&first_err, bq2597x_set_vdrop_th(bq, 400));
 
-	return 0;
+	bq2597x_track_err(&first_err, bq2597x_enable_regulation(bq, true));
+
+	if (first_err)
+		bq_err("regulation init failed: %d\n", first_err);
+
+	return first_err;
 }
 
 static int bq2597x_init_device(struct bq2597x *bq)
 {
-	int ret;
-	u8 val;
-	bq2597x_enable_wdt(bq, false);
+	int ret, first_err = 0;
 
-	bq2597x_set_ss_timeout(bq, 1500);
-	bq2597x_set_ibus_ucp_thr(bq, 300);
-	bq2597x_enable_ucp(bq,1);
-	bq2597x_set_sense_resistor(bq, bq->cfg->sense_r_mohm);
+	bq2597x_track_err(&first_err, bq2597x_enable_wdt(bq, false));
 
-	bq2597x_init_protection(bq);
-	bq2597x_init_adc(bq);
-	bq2597x_init_int_src(bq);
+	bq2597x_track_err(&first_err, bq2597x_set_ss_timeout(bq, 1500));
+	bq2597x_track_err(&first_err, bq2597x_set_ibus_ucp_thr(bq, 300));
+	bq2597x_track_err(&first_err, bq2597x_enable_ucp(bq, 1));
 
-	ret = bq2597x_read_byte(bq, BQ2597X_REG_13, &val);
-	bq_err("Bq device ID = 0x%02X\n", val);
-	if (!ret && val == BQ25968_DEV_ID) {
-		bq_err("Bq device ID = 0x%02X\n", val);
-		return 0;
+	ret = bq2597x_set_sense_resistor(bq, bq->cfg->sense_r_mohm);
+	if (ret) {
+		bq_err("failed to set sense resistor %dmohm: %d\n",
+			bq->cfg->sense_r_mohm, ret);
+		first_err = ret;
 	}
 
-	bq2597x_init_regulation(bq);
+	ret = bq2597x_init_protection(bq);
+	if (ret && !first_err)
+		first_err = ret;
 
-	return 0;
+	ret = bq2597x_init_adc(bq);
+	if (ret && !first_err)
+		first_err = ret;
+
+	ret = bq2597x_init_int_src(bq);
+	if (ret && !first_err)
+		first_err = ret;
+
+	if (bq->chip_vendor == BQ25968)
+		return first_err;
+
+	ret = bq2597x_init_regulation(bq);
+	if (ret && !first_err)
+		first_err = ret;
+
+	return first_err;
 }
 
 static int bq2597x_set_present(struct bq2597x *bq, bool present)
 {
-    if (present != bq->usb_present) {
-        bq_info("changed usb_present [%d] -> [%d]\n", bq->usb_present, present);
-        if (present) {
-            bq2597x_init_device(bq);
-        }
-        bq->usb_present = present;
-    }
+	bool changed;
+
+	mutex_lock(&bq->charging_disable_lock);
+	changed = present != bq->usb_present;
+	mutex_unlock(&bq->charging_disable_lock);
+
+	if (changed && present) {
+		int ret = bq2597x_init_device(bq);
+
+		/* do not swallow it: the caller (set_property) must see it */
+		if (ret) {
+			bq_err("re-init after plug failed: %d\n", ret);
+			return ret;
+		}
+	}
+
+	if (changed) {
+		mutex_lock(&bq->charging_disable_lock);
+		bq_info("changed usb_present [%d] -> [%d]\n",
+			bq->usb_present, present);
+		bq->usb_present = present;
+		mutex_unlock(&bq->charging_disable_lock);
+	}
 
 	return 0;
 }
@@ -1620,8 +1773,12 @@ static ssize_t bq2597x_show_registers(struct device *dev,
 	for (addr = 0x0; addr <= 0x36; addr++) {
 		ret = bq2597x_read_byte(bq, addr, &val);
 		if (ret == 0) {
-			len = snprintf(tmpbuf, PAGE_SIZE - idx,
+			len = snprintf(tmpbuf, sizeof(tmpbuf),
 					"Reg[%.2X] = 0x%.2x\n", addr, val);
+			if (len < 0 || len >= (int)sizeof(tmpbuf))
+				continue;
+			if (idx + len >= PAGE_SIZE)
+				break;
 			memcpy(&buf[idx], tmpbuf, len);
 			idx += len;
 		}
@@ -1639,68 +1796,20 @@ static ssize_t bq2597x_store_register(struct device *dev,
 	unsigned int val;
 
 	ret = sscanf(buf, "%x %x", &reg, &val);
-	if (ret == 2 && reg <= 0x36)
-		bq2597x_write_byte(bq, (unsigned char)reg, (unsigned char)val);
+	if (ret != 2 || reg > 0x36 || val > 0xff)
+		return -EINVAL;
+
+	ret = bq2597x_write_byte(bq, reg, val);
+	if (ret)
+		return ret;
 
 	return count;
 }
 
 static DEVICE_ATTR(registers, 0660, bq2597x_show_registers, bq2597x_store_register);
 
-#ifdef CONFIG_DUAL_BQ2597X
-static ssize_t bq2597x_show_diff_ti_bus_current(struct device *dev,struct device_attribute *attr,char *buf)
-{
-	struct bq2597x *bq = dev_get_drvdata(dev);
-	static struct power_supply *bq2597x_slave = NULL;
-	int diff_ti_bus_current = -1;
-	int ti_bus_current_master = 0;
-	int ti_bus_current_slave = 0;
-	int result = 0;
-	int rc;
-	int len;
-	union power_supply_propval pval = {
-		0,
-	};
-	if(bq->mode == BQ25970_ROLE_MASTER){
-		/*get bq2597x_slave ti_bus_current*/
-		if(!bq2597x_slave){
-			bq2597x_slave = power_supply_get_by_name("bq2597x-slave");
-			if(!bq2597x_slave){
-				bq_dbg("failed get bq2597x-slave \n");
-				return 0;
-			}
-			bq_dbg("success get bq2597x-slave \n");
-		}
-		rc = power_supply_get_property(bq2597x_slave,POWER_SUPPLY_PROP_TI_BUS_CURRENT,&pval);
-		if (rc < 0) {
-			bq_dbg("failed get bq2597x-slave ti_bus_current \n");
-			return -EINVAL;
-		}
-		ti_bus_current_slave = pval.intval;
-		/*get bq2597x_master ti_bus_current*/
-		rc = bq2597x_get_adc_data(bq, ADC_IBUS, &result);
-		if (!rc)
-			ti_bus_current_master = result;
-		else
-			ti_bus_current_master = bq->ibus_curr;
-		/* get diff_ti_bus_current = ti_bus_current_master - ti_bus_current_slave */
-		if(ti_bus_current_master > ti_bus_current_slave)
-			diff_ti_bus_current = ti_bus_current_master - ti_bus_current_slave;
-		else
-			diff_ti_bus_current = ti_bus_current_slave - ti_bus_current_master;
-	} else if (bq->mode == BQ25970_ROLE_SLAVE) {
-		diff_ti_bus_current = -1;
-	}
-	len = snprintf(buf, 1024, "%d\n", diff_ti_bus_current);
-	return len;
-}
-static DEVICE_ATTR(diff_ti_bus_current,0660,bq2597x_show_diff_ti_bus_current,NULL);
-#endif
 static struct attribute *bq2597x_attributes[] = {
 	&dev_attr_registers.attr,
-#ifdef CONFIG_DUAL_BQ2597X
-	&dev_attr_diff_ti_bus_current.attr,
-#endif
 	NULL,
 };
 
@@ -1722,24 +1831,64 @@ static int bq2597x_charger_get_property(struct power_supply *psy,
 {
 	struct bq2597x *bq = power_supply_get_drvdata(psy);
 	bool result;
+	int mode;
 	int ret;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		bq2597x_check_charge_enabled(bq, &result);
-		val->intval = result;
+		ret = bq2597x_check_charge_enabled(bq, &result);
+		if (ret < 0)
+			return ret;
+		val->intval = result ? POWER_SUPPLY_STATUS_CHARGING :
+				       POWER_SUPPLY_STATUS_NOT_CHARGING;
 		break;
-	case POWER_SUPPLY_PROP_PRESENT:
-		val->intval = bq->usb_present;
+	case POWER_SUPPLY_PROP_PRESENT: {
+		/*
+		 * usb_present is only refreshed by the IRQ handler and at
+		 * probe: one lost interrupt and the cached value lies.
+		 * Re-read the hardware VBUS_INSERT bit on request - a single
+		 * I2C read, no polling - and refresh the cache with it.
+		 *
+		 * Context: get_property runs in process context (the sysfs read
+		 * path, or a consumer calling power_supply_get_property()), and
+		 * in-tree supplies already do single i2c/regmap reads here, so
+		 * this read may sleep.  It is kept synchronous on purpose: a
+		 * cached value is exactly what this case exists to stop
+		 * trusting, so a deferred refresh would reintroduce the bug.
+		 *
+		 * In standalone mode a transition is handed to the existing
+		 * status work, which enables/disables the charge path and
+		 * notifies the supply change.
+		 */
+		u8 stat;
+		bool present, changed;
+
+		ret = bq2597x_read_byte(bq, BQ2597X_REG_0D, &stat);
+		if (ret)
+			return ret;
+
+		present = !!(stat & VBUS_INSERT);
+
+		mutex_lock(&bq->charging_disable_lock);
+		changed = present != bq->usb_present;
+		bq->vbus_present = present;
+		bq->usb_present = present;
+		val->intval = present;
+		mutex_unlock(&bq->charging_disable_lock);
+
+		if (changed && !bq->typec_psy)
+			schedule_delayed_work(&bq->status_changed_work, 0);
 		break;
+	}
 	case POWER_SUPPLY_PROP_MODEL_NAME:
-		ret = bq2597x_get_work_mode(bq, &bq->mode);
+		/* read-only property: use a local copy, never mutate bq->mode */
+		ret = bq2597x_get_work_mode(bq, &mode);
 		if (ret) {
 			val->strval = "unknown";
 		} else {
-			if (bq->mode == BQ25970_ROLE_MASTER)
+			if (mode == BQ25970_ROLE_MASTER)
 				val->strval = "bq2597x-master";
-			else if (bq->mode == BQ25970_ROLE_SLAVE)
+			else if (mode == BQ25970_ROLE_SLAVE)
 				val->strval = "bq2597x-slave";
 			else
 				val->strval = "bq2597x-standalone";
@@ -1758,10 +1907,14 @@ static int bq2597x_charger_set_property(struct power_supply *psy,
 				       const union power_supply_propval *val)
 {
 	struct bq2597x *bq = power_supply_get_drvdata(psy);
+	int ret;
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_PRESENT:
-		bq2597x_set_present(bq, !!val->intval);
+		/* set_property -> set_present -> init_device: no hop drops it */
+		ret = bq2597x_set_present(bq, !!val->intval);
+		if (ret)
+			return ret;
 		break;
 	default:
 		return -EINVAL;
@@ -1939,9 +2092,15 @@ static void bq2597x_check_fault_status(struct bq2597x *bq)
 		bq->bus_ocp_fault = !!(flag & BUS_OCP_FAULT);
 		bq->bat_therm_fault = !!(flag & TS_BAT_FAULT);
 		bq->bus_therm_fault = !!(flag & TS_BUS_FAULT);
+		bq->die_therm_fault = !!(flag & TS_DIE_FAULT);
 
+		/* TBUS_TBAT_ALARM is a single combined bus/bat thermal
+		 * alarm bit: the hardware provides no per-source
+		 * indication, so both fields reflect the combined alarm.
+		 */
 		bq->bat_therm_alarm = !!(flag & TBUS_TBAT_ALARM);
 		bq->bus_therm_alarm = !!(flag & TBUS_TBAT_ALARM);
+		bq->die_therm_alarm = !!(flag & TS_DIE_FAULT);
 	}
 
 	mutex_unlock(&bq->data_lock);
@@ -1958,25 +2117,45 @@ static irqreturn_t bq2597x_charger_interrupt(int irq, void *dev_id)
 	bq_info("INT OCCURED\n");
 
 	mutex_lock(&bq->irq_complete);
-	bq->irq_waiting = true;
 	if (!bq->resume_completed) {
+		/*
+		 * Suspending: do not service the event now.  Remember that it
+		 * is pending (suspend_noirq aborts on it, resume replays it)
+		 * and mask the line so it cannot storm.
+		 */
+		bq->irq_waiting = true;
 		dev_dbg(bq->dev, "IRQ triggered before device-resume\n");
 		if (!bq->irq_disabled) {
 			disable_irq_nosync(irq);
 			bq->irq_disabled = true;
 		}
-		bq->irq_waiting = false;
 		mutex_unlock(&bq->irq_complete);
 		return IRQ_HANDLED;
 	}
-	bq->irq_waiting = false;
 	/* dump some impoartant registers and alarm fault status for debug */
 	bq2597x_dump_important_regs(bq);
 	bq2597x_check_alarm_status(bq);
 	bq2597x_check_fault_status(bq);
 	mutex_unlock(&bq->irq_complete);
 
-	/* power_supply_changed(bq->fc2_psy); */
+	/*
+	 * Without a Type-C supplier there is no notifier to follow the cable:
+	 * track VBUS_INSERT here so standalone charging still reacts to plug
+	 * and unplug events.
+	 */
+	if (!bq->typec_psy) {
+		bool present = bq->vbus_present;
+
+		bq2597x_update_charge_enable(bq, present);
+
+		mutex_lock(&bq->charging_disable_lock);
+		bq->usb_present = present;
+		bq->charge_state = present;
+		mutex_unlock(&bq->charging_disable_lock);
+	}
+
+	if (bq->fc2_psy)
+		power_supply_changed(bq->fc2_psy);
 
 	return IRQ_HANDLED;
 }
@@ -2036,15 +2215,6 @@ static void create_debugfs_entry(struct bq2597x *bq)
 		debugfs_create_file("registers",
 					S_IFREG | S_IRUGO,
 					bq->debug_root, bq, &reg_debugfs_ops);
-
-		debugfs_create_x32("skip_reads",
-					S_IFREG | S_IWUSR | S_IRUGO,
-					bq->debug_root,
-					&(bq->skip_reads));
-		debugfs_create_x32("skip_writes",
-					S_IFREG | S_IWUSR | S_IRUGO,
-					bq->debug_root,
-					&(bq->skip_writes));
 	}
 }
 
@@ -2066,30 +2236,118 @@ static struct of_device_id bq2597x_charger_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, bq2597x_charger_match_table);
 
+static int bq2597x_read_typec_online(struct bq2597x *bq)
+{
+	union power_supply_propval propval;
+	unsigned int delay;
+	int ret;
+
+	ret = power_supply_get_property(bq->typec_psy,
+			POWER_SUPPLY_PROP_ONLINE, &propval);
+	if (ret) {
+		/*
+		 * Do not lose the charge retry on a transient ONLINE error:
+		 * keep the last valid state and re-arm status_changed_work.
+		 * The delay doubles up to a cap so a permanent error cannot
+		 * busy-loop the work; the notifier still cancels the work on
+		 * a valid unplug read.
+		 */
+		mutex_lock(&bq->charging_disable_lock);
+		delay = bq->online_retry_delay_ms ?
+			bq->online_retry_delay_ms * 2 : BQ2597X_ONLINE_RETRY_MS;
+		if (delay > BQ2597X_ONLINE_RETRY_MAX_MS)
+			delay = BQ2597X_ONLINE_RETRY_MAX_MS;
+		bq->online_retry_delay_ms = delay;
+		mutex_unlock(&bq->charging_disable_lock);
+
+		bq_err("Failed to get ONLINE property: %d, retry in %u ms\n",
+		       ret, delay);
+		mod_delayed_work(system_wq, &bq->status_changed_work,
+				 msecs_to_jiffies(delay));
+		return ret;
+	}
+
+	mutex_lock(&bq->charging_disable_lock);
+	bq->online_retry_delay_ms = 0;
+	bq->charge_state = propval.intval;
+	bq->usb_present = !!propval.intval;
+	mutex_unlock(&bq->charging_disable_lock);
+
+	power_supply_changed(bq->fc2_psy);
+
+	return 0;
+}
+
+static void bq2597x_standalone_reconcile(struct bq2597x *bq)
+{
+	bool present;
+	u8 stat;
+	int ret;
+
+	ret = bq2597x_read_byte(bq, BQ2597X_REG_0D, &stat);
+	if (ret)
+		return;
+
+	present = !!(stat & VBUS_INSERT);
+
+	mutex_lock(&bq->charging_disable_lock);
+	bq->vbus_present = present;
+	bq->usb_present = present;
+	bq->charge_state = present;
+	mutex_unlock(&bq->charging_disable_lock);
+
+	bq2597x_update_charge_enable(bq, present);
+
+	power_supply_changed(bq->fc2_psy);
+}
+
+static void bq2597x_status_changed_worker(struct work_struct *work)
+{
+	struct bq2597x *bq = container_of(work, struct bq2597x,
+					  status_changed_work.work);
+	bool present;
+	int ret;
+
+	if (!bq->typec_psy) {
+		bq2597x_standalone_reconcile(bq);
+		return;
+	}
+
+	ret = bq2597x_read_typec_online(bq);
+	if (ret)
+		return;
+
+	mutex_lock(&bq->charging_disable_lock);
+	present = bq->usb_present;
+	mutex_unlock(&bq->charging_disable_lock);
+
+	bq2597x_update_charge_enable(bq, present);
+}
+
 static int bq2597x_notifier_call(struct notifier_block *nb,
 		unsigned long val, void *v)
 {
 	struct bq2597x *chip = container_of(nb, struct bq2597x, nb);
 	struct power_supply *psy = v;
-	union power_supply_propval propval;
+	int ret;
 
 	if (psy == chip->typec_psy) {
-		power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &propval);
+		ret = bq2597x_read_typec_online(chip);
+		if (ret)
+			return NOTIFY_OK;
 
-		chip->charge_state = propval.intval;
-        chip->usb_present = !!propval.intval;
+		if (chip->usb_present) {
+			schedule_delayed_work(&chip->status_changed_work,
+					      msecs_to_jiffies(30000));
+		} else {
+			cancel_delayed_work_sync(&chip->status_changed_work);
 
-		power_supply_changed(chip->fc2_psy);
+			mutex_lock(&chip->charging_disable_lock);
+			chip->usb_present = false;
+			mutex_unlock(&chip->charging_disable_lock);
 
-        if (chip->usb_present) {
-            msleep(30000);
-			bq2597x_enable_charge(chip, true);
-			bq2597x_check_charge_enabled(chip, &chip->charge_enabled);
-        }
-        else {
-			bq2597x_enable_charge(chip, false);
-			bq2597x_check_charge_enabled(chip, &chip->charge_enabled);
-        }
+			bq2597x_update_charge_enable(chip, false);
+		}
 	}
 
 	return NOTIFY_OK;
@@ -2148,11 +2406,39 @@ static int bq2597x_charger_probe(struct i2c_client *client)
 		return ret;
 	}
 
+	INIT_DELAYED_WORK(&bq->status_changed_work,
+			  bq2597x_status_changed_worker);
+
 	determine_initial_status(bq);
+
+	/*
+	 * Prefer the Type-C supplier described by the device tree so we do not
+	 * depend on the TCPM psy name.  If the TCPM is not probed yet, defer;
+	 * if the board describes none, fall back to the legacy name and then
+	 * to the charger's own VBUS status.
+	 *
+	 * This must happen before anything that is not devm-managed is
+	 * registered (psy, IRQ, debugfs, sysfs): a -EPROBE_DEFER returned
+	 * after them would leave them behind, and the re-probe would then die
+	 * with -EEXIST in sysfs_create_group() and never succeed again.
+	 */
+	bq->typec_psy = power_supply_get_by_phandle(node, "typec");
+	if (!bq->typec_psy)
+		bq->typec_psy = power_supply_get_by_name(
+			"tcpm-source-psy-c440000.spmi:pmic@2:typec@1500");
+	if (IS_ERR(bq->typec_psy)) {
+		ret = PTR_ERR(bq->typec_psy);
+		bq->typec_psy = NULL;
+		if (ret == -EPROBE_DEFER) {
+			cancel_delayed_work_sync(&bq->status_changed_work);
+			return -EPROBE_DEFER;
+		}
+		dev_warn(bq->dev, "Failed to get USB Type-C: %d\n", ret);
+	}
 
 	ret = bq2597x_psy_register(bq);
 	if (ret)
-		return ret;
+		goto err_1;
 
 	if (client->irq) {
 		ret = devm_request_threaded_irq(&client->dev, client->irq,
@@ -2174,7 +2460,7 @@ static int bq2597x_charger_probe(struct i2c_client *client)
 	ret = sysfs_create_group(&bq->dev->kobj, &bq2597x_attr_group);
 	if (ret) {
 		bq_err("failed to register sysfs. err: %d\n", ret);
-		goto err_1;
+		goto err_2;
 	}
 
 	/* determine_initial_status(bq); */
@@ -2182,28 +2468,48 @@ static int bq2597x_charger_probe(struct i2c_client *client)
 	bq_info("bq2597x probe successfully, Part Num:%d\n!",
 				bq->part_no);
 
-	bq->typec_psy = power_supply_get_by_name(
-			"tcpm-source-psy-c440000.spmi:pmic@2:typec@1500");
-	if (IS_ERR(bq->typec_psy)) {
-		ret = PTR_ERR(bq->typec_psy);
-		dev_warn(bq->dev, "Failed to get USB Type-C: %d\n", ret);
-		bq->typec_psy = NULL;
-	}
-
 	if (bq->typec_psy) {
 		bq->nb.notifier_call = bq2597x_notifier_call;
 		ret = power_supply_reg_notifier(&bq->nb);
 		if (ret) {
 			dev_err(bq->dev,
 				"Failed to register notifier: %d\n", ret);
-			return ret;
+			goto err_3;
 		}
+
+		/* Registration does not replay the initial state: re-read it now. */
+		bq2597x_notifier_call(&bq->nb, 0, bq->typec_psy);
+	} else {
+		/*
+		 * Standalone setup: no Type-C supplier.  Do not leave the charge
+		 * path dead - drive it from the charger's own VBUS_INSERT bit,
+		 * which the interrupt handler keeps refreshed.
+		 */
+		bq2597x_check_alarm_status(bq);
+
+		mutex_lock(&bq->charging_disable_lock);
+		bq->usb_present = bq->vbus_present;
+		bq->charge_state = bq->vbus_present;
+		mutex_unlock(&bq->charging_disable_lock);
+
+		bq2597x_update_charge_enable(bq, bq->vbus_present);
+		power_supply_changed(bq->fc2_psy);
 	}
 
 	return 0;
 
+err_3:
+	sysfs_remove_group(&bq->dev->kobj, &bq2597x_attr_group);
+err_2:
+	debugfs_remove_recursive(bq->debug_root);
+	bq->debug_root = NULL;
 err_1:
-	power_supply_unregister(bq->fc2_psy);
+	cancel_delayed_work_sync(&bq->status_changed_work);
+	/* fc2_psy is devm-managed: devres releases it, no explicit unregister */
+	if (bq->typec_psy) {
+		power_supply_put(bq->typec_psy);
+		bq->typec_psy = NULL;
+	}
 	return ret;
 }
 
@@ -2231,8 +2537,13 @@ static int bq2597x_suspend_noirq(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct bq2597x *bq = i2c_get_clientdata(client);
+	bool irq_waiting;
 
-	if (bq->irq_waiting) {
+	mutex_lock(&bq->irq_complete);
+	irq_waiting = bq->irq_waiting;
+	mutex_unlock(&bq->irq_complete);
+
+	if (irq_waiting) {
 		pr_err_ratelimited("Aborting suspend, an interrupt was detected while suspending\n");
 		return -EBUSY;
 	}
@@ -2243,14 +2554,22 @@ static int bq2597x_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct bq2597x *bq = i2c_get_clientdata(client);
+	bool pending;
 
 	mutex_lock(&bq->irq_complete);
 	bq->resume_completed = true;
-	if (bq->irq_waiting) {
+	/*
+	 * Clear the flag in every path, not only when the event is replayed: a
+	 * sticky irq_waiting would make the next suspend_noirq abort forever on
+	 * an event nobody is going to consume any more.
+	 */
+	pending = bq->irq_waiting;
+	bq->irq_waiting = false;
+	if (pending && bq->irq_disabled && client->irq) {
 		bq->irq_disabled = false;
-		enable_irq(client->irq);
 		mutex_unlock(&bq->irq_complete);
-		//bq2597x_charger_interrupt(client->irq, bq);
+		enable_irq(client->irq);
+		bq2597x_charger_interrupt(client->irq, bq);
 	} else {
 		mutex_unlock(&bq->irq_complete);
 	}
@@ -2264,18 +2583,37 @@ static void bq2597x_charger_remove(struct i2c_client *client)
 {
 	struct bq2597x *bq = i2c_get_clientdata(client);
 
+	if (bq->typec_psy)
+		power_supply_unreg_notifier(&bq->nb);
+
+	cancel_delayed_work_sync(&bq->status_changed_work);
+
+	if (bq->typec_psy) {
+		power_supply_put(bq->typec_psy);
+		bq->typec_psy = NULL;
+	}
+
 	bq2597x_enable_adc(bq, false);
 
-	power_supply_unregister(bq->fc2_psy);
+	/* fc2_psy is devm-managed: no explicit unregister here */
+
+	/*
+	 * Stop the IRQ before tearing down anything the handler touches:
+	 * disable_irq() also waits for a handler already running to finish,
+	 * while debugfs and sysfs are not devm-managed and would otherwise be
+	 * removed under it.  devm releases the IRQ itself afterwards.
+	 */
+	if (client->irq)
+		disable_irq(client->irq);
+
+	debugfs_remove_recursive(bq->debug_root);
+	bq->debug_root = NULL;
+	sysfs_remove_group(&bq->dev->kobj, &bq2597x_attr_group);
 
 	mutex_destroy(&bq->charging_disable_lock);
 	mutex_destroy(&bq->data_lock);
 	mutex_destroy(&bq->i2c_rw_lock);
 	mutex_destroy(&bq->irq_complete);
-
-	debugfs_remove_recursive(bq->debug_root);
-
-	sysfs_remove_group(&bq->dev->kobj, &bq2597x_attr_group);
 }
 
 

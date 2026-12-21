@@ -2,7 +2,7 @@
 
 **Part:** STMicroelectronics FTS, I2C address `0x49`
 **Bus:** `i2c@a94000` (QUPV3 wrap1 SE5) → mainline label `&i2c13`
-**Driver:** `patches/fts-umi.c`
+**Driver:** `fts521/` (port mainline; `patches/fts-umi.c` e' la versione vecchia e non viene compilata)
 
 ## How the part was identified
 
@@ -532,6 +532,9 @@ uses plain `i2c_transfer()`, and it carries the full init flow including the
 full panel init.  The plan that follows from this is to wrap the bit-banged bus
 in a real `i2c_algorithm`/`i2c_adapter` (the bus works; only the QUP DMA path is
 broken) and let that driver probe 0x49 unchanged.
+
+Update: the active touch bus is the GENI `&i2c13`; the bit-banged adapter is
+not built any more.
 
 ## The .ftb image has no CX section - do not force flash
 

@@ -27,7 +27,7 @@ except Exception:
     pass
 
 # 匹配 `label: node@addr {`（注意不能误吃 `&ref {` 这种）
-RE_LABEL_DEF = re.compile(r"^\s*([A-Za-z_][\w-]*)\s*:\s*[\w,.\-+@]+\s*\{")
+RE_LABEL_DEF = re.compile(r"([A-Za-z_][\w-]*)\s*:\s*[\w,.\-+@]+\s*\{")
 RE_REF = re.compile(r"&([A-Za-z_][\w]*)")
 RE_DELETE = re.compile(r"/delete-node/\s*&([\w]+)")
 RE_NODE_OPEN = re.compile(r"^\s*(?:[\w-]+\s*:\s*)?([\w,.\-+@]+)\s*\{")
@@ -50,11 +50,29 @@ def strip_comments(text):
     return text
 
 
+def braces_outside_strings(line):
+    braces = []
+    in_string = False
+    escaped = False
+    for ch in line:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{}":
+            braces.append(ch)
+    return braces
+
+
 def collect_defs(text):
     out = set()
     for line in text.splitlines():
-        m = RE_LABEL_DEF.match(line)
-        if m:
+        for m in RE_LABEL_DEF.finditer(line):
             out.add(m.group(1))
     return out
 
@@ -96,9 +114,12 @@ def check_file(path, defs, problems):
             if node in stack[-1]:
                 problems.append("%s:%d: 同一父节点下重复节点 %r" % (name, lineno, node))
             stack[-1].add(node)
-            stack.append(set())
-        elif s.startswith("}"):
-            if len(stack) > 1:
+        # 按字符串外的 { / } 收放作用域：同一行开闭的覆写块和节点块
+        # 不能留下多余的 scope。
+        for brace in braces_outside_strings(line):
+            if brace == "{":
+                stack.append(set())
+            elif len(stack) > 1:
                 stack.pop()
 
     # 5. status 取值
@@ -142,7 +163,10 @@ def main(argv):
             continue
         defs |= collect_defs(strip_comments(read(f)))
     # dts 里 include 的 dtsi 也要参与
-    for f in list(files):
+    i = 0
+    while i < len(files):
+        f = files[i]
+        i += 1
         for inc in re.findall(r'#include\s+"([^"]+)"', read(f)):
             p = os.path.join(os.path.dirname(f), inc)
             if os.path.exists(p) and p not in files:

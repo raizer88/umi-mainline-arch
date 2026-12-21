@@ -106,6 +106,8 @@ DROP = re.compile(r'^(qcom,dsi-select-clocks|qcom,panel-supply-entries|qcom,dsi-
 
 
 def find_block(src, start):
+    # ★ 数括号前先跳过注释：手写 .dts 里 "} /* fine */" 或 "// ... }" 里的括号
+    #   不该参与配平（dump 出来的 dts 没注释，所以以前没暴露）。字符串照旧跳过。
     depth, i, n, s = 1, start, len(src), None
     while i < n:
         c = src[i]
@@ -117,6 +119,18 @@ def find_block(src, start):
                 s = None
         elif c in ('"', "'"):
             s = c
+        elif src.startswith('//', i):
+            j = src.find('\n', i + 2)
+            if j < 0:
+                return -1
+            i = j
+            continue
+        elif src.startswith('/*', i):
+            j = src.find('*/', i + 2)
+            if j < 0:
+                return -1
+            i = j + 2
+            continue
         elif c == '{':
             depth += 1
         elif c == '}':
@@ -138,8 +152,13 @@ def to_bytes_hex(val):
     if v.startswith('<'):
         body = v.strip()[1:-1]
         out = []
-        for t in re.findall(r'0x([0-9a-fA-F]+)', body):
+        for t in body.split():
+            t = t.strip(',')
+            if not re.fullmatch(r'0x[0-9a-fA-F]+', t):
+                raise ValueError("<%s> 里的单元 %r 不是 0x 十六进制" % (body, t))
             n = int(t, 16)
+            if n > 0xffffffff:
+                raise ValueError("<%s> 里的单元 %r 超出 32 位" % (body, t))
             out += ["%02x" % b for b in n.to_bytes(4, 'big')]
         return out
     return None
@@ -168,7 +187,7 @@ def main():
     fn = os.path.join(a.panels_dir, a.enable + ".dts")
     if not os.path.exists(fn):
         sys.exit("找不到 %s" % fn)
-    src = open(fn, encoding="latin1").read()
+    src = open(fn, encoding="utf-8").read()
     body_start = src.find('{')
     body_end = find_block(src, body_start + 1)
     body = src[body_start + 1:body_end]
@@ -179,6 +198,9 @@ def main():
             continue
         if k in KEEP:
             seen.add(k)
+            if panel_id:
+                sys.stderr.write("!! %s: 重复的 panel-id 属性 %s，已忽略\n" % (fn, k))
+                continue
             panel_id = v
             lines.append('\t\txiaomi,panel-id = %s;' % v)
             continue
@@ -194,11 +216,15 @@ def main():
                 new = nw
                 break
         if not new:
+            sys.stderr.write("!! %s: 属性 %s 不在 RENAME/DROP 里，已丢弃\n" % (fn, k))
             continue
         seen.add(k)
         v = " ".join(v.split())
         if new in ("xiaomi,on-seq", "xiaomi,off-seq"):
-            toks = to_bytes_hex(v)
+            try:
+                toks = to_bytes_hex(v)
+            except ValueError as e:
+                sys.exit("!! %s: %s" % (fn, e))
             if not toks:
                 continue
             # ★ <...> 里的单元只能用空白分隔，**不能写逗号**（那是 /bits/ 数组之外
@@ -253,17 +279,25 @@ def main():
     out.append("\t};")
     out.append("};")
     out.append("")
+    # ★ data-lanes 不能写死成 4 lane：下游每个变体自带 qcom,mdss-dsi-lane-map，
+    #   而 lane-0..3-state 已经被 M7b 从 DROP 里丢掉了，唯一还能用的来源就是
+    #   这个字符串。只认 lane_map_0123（4 lane 全开、顺序 0/1/2/3）；
+    #   别的值推不出 data-lanes，宁可报错也不要发一份假的 4 lane 配置。
+    lm = [l for l in lines if "lane-map" in l]
+    m = re.search(r"lane_map_([0-9]+)", lm[0]) if lm else None
+    if not m or m.group(1) != "0123":
+        sys.exit("!! %s: lane-map 不是 lane_map_0123（%r），拒绝生成 data-lanes"
+                 % (fn, lm[0] if lm else None))
+    lanes = " ".join(m.group(1))
     out.append("&mdss_dsi0_out {")
-    out.append("\tdata-lanes = <0 1 2 3>;\t/* 下游 lane-0..3-state 全开 => 4 lane DPHY */")
+    out.append("\tdata-lanes = <%s>;\t/* 下游 lane-map = lane_map_%s => 4 lane DPHY */"
+               % (lanes, m.group(1)))
     out.append("\tremote-endpoint = <&umi_panel_in>;")
     out.append("};")
 
     text = "\n".join(out) + "\n"
-    if any(ord(ch) > 127 for ch in text):
-        enc = "utf-8"
-    else:
-        enc = "utf-8"
-    with open(a.output, "w", encoding=enc, newline="\n") as f:
+    # ★ 读和写用同一种编码（utf-8）：以前读 latin1、写 utf-8，非 ASCII 会被写坏。
+    with open(a.output, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     print("写出 %s：%d 个属性，status=%s%s，panel-id %s"
           % (a.output, len(lines), a.status,

@@ -18,6 +18,11 @@ OUT=${OUT:-/root/arch/umi-mini-rootfs.img}
 BB=${BB:-/tmp/armroot/bin/busybox.static}
 MNT=/mnt/umimini
 
+if mountpoint -q "$MNT"; then
+	echo "!! $MNT 已经挂着，先卸载再运行本脚本（避免把内容写进别的镜像）"
+	exit 1
+fi
+
 [ -x "$BB" ] || { echo "!! 找不到静态 busybox: $BB"; exit 1; }
 
 echo "== 输出 $OUT ($SIZE_MB MiB)"

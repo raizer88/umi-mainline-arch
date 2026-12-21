@@ -15,11 +15,18 @@
 set -e
 WS=${WS:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
 NAME=${NAME:-boot-umi.img}
+if [ "$NAME" = boot-umi.img ] && [ "${TOUCH:-fts521}" != fts521 ]; then
+	echo "ERRORE: TOUCH=$TOUCH richiede un NAME esplicito (non sovrascrivere boot-umi.img)" >&2
+	exit 1
+fi
 
-echo "== [1/2] 编内核（默认配置：全功能）=="
+echo "== [1/3] 编内核（默认配置：全功能）=="
 sh "$WS/scripts/build.sh"
 
-echo "== [2/2] 打包 $WS/out/$NAME =="
+echo "== [2/3] 重新生成 initramfs =="
+sh "$WS/scripts/mkinitramfs.sh"
+
+echo "== [3/3] 打包 $WS/out/$NAME =="
 python3 "$WS/tools/pack-umi.py" \
 	--dtb "$WS/out/sm8250-xiaomi-umi-wifi.dtb" \
 	-o "$WS/out/$NAME"

@@ -31,8 +31,11 @@ def u32(off):
     return int.from_bytes(data[off:off + 4], "little")
 
 
-print("signature  %08x  (expect 55aa55aa)" % u32(0))
-print("ftb_ver    %08x  (expect 1)" % u32(4))
+sig, ver = u32(0), u32(4)
+print("signature  %08x  (expect 55aa55aa)" % sig)
+print("ftb_ver    %08x  (expect 1)" % ver)
+if sig != 0x55aa55aa or ver != 1:
+    sys.exit("not an FTB image: signature/version mismatch")
 print("chip id    %02x %02x" % (data[8], data[9]))
 print("svn rev    %08x" % u32(12))
 print("fw ver     %04x" % (u32(16) & 0xffff))
@@ -41,7 +44,10 @@ print("cfg ver    %08x" % u32(24))
 
 total = len(data)
 best = None
-for off in range(28, 96, 4):
+# Known layout: section table at offset 44, 68 byte header (parseBinFile()).
+if sum(u32(44 + 4 * i) for i in range(4)) + 68 == total:
+    best = (44, [u32(44 + 4 * i) for i in range(4)], 68)
+for off in range(28, 96, 4) if not best else ():
     sizes = [u32(off + 4 * i) for i in range(4)]
     s = sum(sizes)
     if 0 < s <= total and total - s in (off + 16, off + 20, off + 24):

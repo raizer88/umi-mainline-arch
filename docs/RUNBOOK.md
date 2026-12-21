@@ -225,7 +225,7 @@ initramfs 默认**开机 60 秒后自动画一次**（这是自测，不是真�
 python tools\decode-panic-qr.py "https://umi.local/panic?a=aarch64&v=6.12.94-umi&zl=0123456789..."
 ```
 
-不想自动画：`mkinitramfs.sh --no-panic-test`；改秒数：`--test-panic 120`。
+目前 `mkinitramfs.sh` 没有关闭或改秒数的参数（只支持 `--root` / `--rootfstype` / `--reboot` / `--dump-partition`）。
 想换样式（`qr_code` / `kmsg` / `user`）：`scripts/set-panic-screen.sh kmsg`。
 运行时直接改（不用重编）：`echo kmsg > /sys/module/drm/parameters/panic_screen`。
 

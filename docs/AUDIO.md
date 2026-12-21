@@ -29,7 +29,6 @@ not survive a restart. The reference port ships 817/4 (conservative, CSOT
 panel); this unit wants 913/20.
 
 There is also a boot race, unrelated to the format: the ADSP reports `running`
-, unrelated to the format: the ADSP reports `running`
 before its APR services exist, so the card probe can fail with
 `snd-sm8250: MultiMedia1: error getting cpu dai name` and no card is created at
 all. `deploy/umi-audio-init.sh` retries the machine driver until the card
@@ -110,8 +109,7 @@ modprobe snd-soc-cs35l41-i2c snd-soc-sm8250
 
 The q6 components are not reliably auto-loaded by modalias, so the card defers
 once and never retries. `deploy/umi-audio-init.sh` (installed as the
-`umi-audio-init` unit) does all of it: modules, the routing below, and the
-levels.
+`umi-audio-init` unit) does all of it: modules and the routing below.
 
 ## Routing is required
 
@@ -133,19 +131,14 @@ TX:  "MultiMediaN Mixer <port>"           e.g. MultiMedia1 Mixer TERT_MI2S_TX
 ## Levels
 
 The driver defaults (`913/913` digital, `20/20` analog) are loud enough to trip
-`cs35l41 3-0042: Over temperature warning`. The init script sets 42 % and 60 %.
-These controls are **not** simple controls, so `sset <name>` fails — use
-`cset name='...'`, and address them by name rather than numid:
-
-```sh
-amixer -c 0 cset name='LCV Digital PCM Volume' 42%
-amixer -c 0 cset name='RCV Digital PCM Volume' 42%
-amixer -c 0 cset name='LCV Analog PCM Volume'  60%
-amixer -c 0 cset name='RCV Analog PCM Volume'  60%
-```
-
-Override at boot with `DIGITAL_PCT=` / `ANALOG_PCT=` in the unit's
-`Environment=` lines.
+`cs35l41 3-0042: Over temperature warning`. The levels live in the UCM,
+`deploy/ucm2/Xiaomi/umi/HiFi.conf` (`Speaker` section), and PulseAudio
+re-applies them every time it opens the card; on this unit they are the chip
+maximum, `913/913` digital and `20/20` analog. `deploy/umi-audio-init.sh`
+leaves them alone and `amixer cset` does not survive a restart. These controls
+are **not** simple controls, so `sset <name>` fails — use `cset name='...'`,
+and address them by name rather than numid. The raw `cset` lines are quoted
+under [Audio stack: UCM](#audio-stack-ucm-fixed).
 
 ## Verify
 

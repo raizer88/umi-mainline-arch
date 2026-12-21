@@ -43,6 +43,36 @@ def align(n, page):
     return (n + page - 1) // page * page
 
 
+def gunzip_first(data):
+    """解压第一个 gzip 成员，返回 (输出, unused_data)。
+
+    流没有到达 Z_STREAM_END（截断、缺 CRC/ISIZE）时 d.eof 为 False：
+    拒绝部分输出并抛出 ValueError，只有流已结束时才读取 unused_data。
+    """
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)   # 16 = 按 gzip 头解析
+    out = d.decompress(data)
+    out += d.flush()
+    if not d.eof:
+        raise ValueError("gzip troncato")
+    return out, d.unused_data
+
+
+def scan_dtbs(blob):
+    hits = []
+    start = 0
+    while True:
+        i = blob.find(FDT_MAGIC, start)
+        if i < 0:
+            break
+        # 用 totalsize 校验是不是真的 FDT
+        if i + 8 <= len(blob):
+            tot = struct.unpack_from(">I", blob, i + 4)[0]
+            if 0x1000 < tot <= len(blob) - i:
+                hits.append((i, tot))
+        start = i + 4
+    return hits
+
+
 class BootImg:
     def __init__(self):
         self.raw = b""
@@ -79,8 +109,10 @@ class BootImg:
     def parse(cls, data):
         b = cls()
         b.raw = data
-        if len(data) < 4096 or data[:8] != MAGIC:
+        if data[:8] != MAGIC:
             raise ValueError("不是 Android boot image（magic 不对）")
+        if len(data) < 1632:
+            raise ValueError("boot image troncato: header base richiede 1632 byte, il file ne ha %d" % len(data))
         (b.magic,
          b.kernel_size, b.kernel_addr,
          b.ramdisk_size, b.ramdisk_addr,
@@ -88,6 +120,19 @@ class BootImg:
          b.tags_addr, b.page_size,
          b.header_version, b.os_version,
          b.name, b.cmdline, b.id, b.extra_cmdline) = struct.unpack_from("<8s10I16s512s32s1024s", data, 0)
+        if b.header_version >= 2:
+            min_header = 1660
+        elif b.header_version == 1:
+            min_header = 1648
+        else:
+            min_header = 1632
+        if len(data) < min_header:
+            raise ValueError("boot image troncato: header v%d richiede %d byte, il file ne ha %d" %
+                             (b.header_version, min_header, len(data)))
+        if b.page_size < 2048 or b.page_size & (b.page_size - 1):
+            raise ValueError("page_size 非法: %d（必须是 >= 2048 的 2 的幂）" % b.page_size)
+        if len(data) < b.page_size:
+            raise ValueError("文件长度 %d 小于 page_size %d" % (len(data), b.page_size))
         if b.header_version >= 1:
             (b.recovery_dtbo_size, b.recovery_dtbo_offset, b.header_size) = struct.unpack_from("<IQI", data, 1632)
         else:
@@ -99,13 +144,23 @@ class BootImg:
 
         p = b.page_size
         off = p
-        b.kernel = data[off:off + b.kernel_size]; off += align(b.kernel_size, p)
-        b.ramdisk = data[off:off + b.ramdisk_size]; off += align(b.ramdisk_size, p)
-        b.second = data[off:off + b.second_size]; off += align(b.second_size, p)
+
+        def take(name, size):
+            nonlocal off
+            if off + size > len(data):
+                raise ValueError("sezione %s oltre EOF: offset=%d size=%d file=%d" %
+                                 (name, off, size, len(data)))
+            chunk = data[off:off + size]
+            off += align(size, p)
+            return chunk
+
+        b.kernel = take("kernel", b.kernel_size)
+        b.ramdisk = take("ramdisk", b.ramdisk_size)
+        b.second = take("second", b.second_size)
         if b.header_version >= 1:
-            off += align(b.recovery_dtbo_size, p)
+            b.recovery_dtbo = take("recovery_dtbo", b.recovery_dtbo_size)
         if b.header_version >= 2:
-            b.dtb = data[off:off + b.dtb_size]; off += align(b.dtb_size, p)
+            b.dtb = take("dtb", b.dtb_size)
         b.trailing = data[off:]
         return b
 
@@ -147,26 +202,14 @@ class BootImg:
         blob = self.kernel
         note = ""
         if blob[:2] == GZIP_MAGIC:
-            d = zlib.decompressobj(16 + zlib.MAX_WBITS)   # 16 = 按 gzip 头解析
             try:
-                blob = d.decompress(blob)
-                blob += d.flush()
+                blob, unused = gunzip_first(blob)
             except Exception as e:                        # noqa: BLE001
                 return hits, "gzip 解压失败: %s" % e
-            if d.unused_data:
-                note = "（gzip 流后还有 %d 字节，是 Image.gz-dtb 的正常形态）" % len(d.unused_data)
-                blob = blob + d.unused_data               # 一起扫，追加的 DTB 在尾部
-        start = 0
-        while True:
-            i = blob.find(FDT_MAGIC, start)
-            if i < 0:
-                break
-            # 用 totalsize 校验是不是真的 FDT
-            if i + 8 <= len(blob):
-                tot = struct.unpack_from(">I", blob, i + 4)[0]
-                if 0x1000 < tot <= len(blob) - i:
-                    hits.append((i, tot))
-            start = i + 4
+            if unused:
+                note = "（gzip 流后还有 %d 字节，是 Image.gz-dtb 的正常形态）" % len(unused)
+                blob = blob + unused                      # 一起扫，追加的 DTB 在尾部
+        hits = scan_dtbs(blob)
         return hits, "解压后 %d 字节%s" % (len(blob), note)
 
     def dump(self, label=""):
@@ -196,7 +239,10 @@ class BootImg:
         else:
             print("   dtb magic        <dtb_size=0，ABL 只能靠 kernel 内嵌 DTB>")
         hits, note = self.embedded_dtbs()
-        print("   kernel 内嵌 DTB  %s  %s" % (hits if hits else "无", note))
+        if note.startswith("gzip 解压失败:"):
+            print("   kernel 内嵌 DTB  !! %s" % note)
+        else:
+            print("   kernel 内嵌 DTB  %s  %s" % (hits if hits else "无", note))
         if self.trailing.strip(b"\0"):
             print("   trailing         %d 字节（非 0，可能是 AVB 签名）" % len(self.trailing))
         return self
@@ -204,7 +250,22 @@ class BootImg:
     # ---------------------------------------------------------------- pack
     def pack(self):
         p = self.page_size
-        parts = [self.kernel, self.ramdisk, self.second, self.recovery_dtbo]
+        if p < 2048 or p & (p - 1):
+            raise ValueError("page_size 非法: %d（必须是 >= 2048 的 2 的幂）" % p)
+        if self.header_version not in (0, 1, 2):
+            raise ValueError("header_version 非法: %d（只支持 0、1、2）" % self.header_version)
+        if self.header_version < 1 and self.recovery_dtbo:
+            raise ValueError("recovery_dtbo non supportato con header v0 (serve --header-version 1 o 2)")
+        if self.header_version >= 1:
+            if self.recovery_dtbo:
+                self.recovery_dtbo_offset = (p + align(self.kernel_size, p) +
+                                             align(self.ramdisk_size, p) +
+                                             align(self.second_size, p))
+            else:
+                self.recovery_dtbo_offset = 0
+        parts = [self.kernel, self.ramdisk, self.second]
+        if self.header_version >= 1:
+            parts.append(self.recovery_dtbo)
         if self.header_version >= 2:
             parts.append(self.dtb)
         for i, d in enumerate(parts):
@@ -213,13 +274,15 @@ class BootImg:
         body = b"".join(parts)
 
         sha = hashlib.sha1()
-        for d, n in ((self.kernel, self.kernel_size), (self.ramdisk, self.ramdisk_size),
-                     (self.second, self.second_size), (self.recovery_dtbo, self.recovery_dtbo_size)):
+        fields = [(self.kernel, self.kernel_size), (self.ramdisk, self.ramdisk_size),
+                  (self.second, self.second_size)]
+        if self.header_version >= 1:
+            fields.append((self.recovery_dtbo, self.recovery_dtbo_size))
+        if self.header_version >= 2:
+            fields.append((self.dtb, self.dtb_size))
+        for d, n in fields:
             sha.update(d)
             sha.update(struct.pack("<I", n))
-        if self.header_version >= 2:
-            sha.update(self.dtb)
-            sha.update(struct.pack("<I", self.dtb_size))
         self.id = sha.digest()
 
         head = struct.pack("<8s10I16s512s32s1024s",
@@ -238,6 +301,8 @@ class BootImg:
                                 1660 if self.header_version >= 2 else 1648)
         if self.header_version >= 2:
             head += struct.pack("<IQ", self.dtb_size, self.dtb_addr)
+        if len(head) > p:
+            raise ValueError("header %d 字节超过 page_size %d，会覆盖 kernel" % (len(head), p))
         head = head.ljust(p, b"\0")
         return head + body + self.trailing
 
@@ -256,6 +321,16 @@ def cmd_info(a):
 
 def cmd_unpack(a):
     b = BootImg.load(a.image)
+    blob = b.kernel
+    if blob[:2] == GZIP_MAGIC:
+        # Image.gz-dtb: 只解压第一个 gzip 成员，把 unused_data（追加的 DTB）接回来；
+        # gzip 截断/损坏必须报错退出，不能当成功处理。
+        try:
+            blob, unused = gunzip_first(blob)
+        except Exception as e:                            # noqa: BLE001
+            print("!! kernel gzip 解压失败: %s" % e, file=sys.stderr)
+            return 1
+        blob += unused
     os.makedirs(a.dir, exist_ok=True)
     for name, data in (("kernel", b.kernel), ("ramdisk", b.ramdisk),
                        ("second", b.second), ("recovery_dtbo", b.recovery_dtbo),
@@ -265,11 +340,9 @@ def cmd_unpack(a):
             with open(fn, "wb") as f:
                 f.write(data)
             print("写出 %s (%d 字节)" % (fn, len(data)))
-    if b.embedded_dtbs()[0] and not b.dtb_size:
-        blob = b.kernel
-        if blob[:2] == GZIP_MAGIC:
-            blob = gzip.decompress(blob)
-        off, tot = b.embedded_dtbs()[0][0]
+    hits = scan_dtbs(blob)
+    if hits and not b.dtb_size:
+        off, tot = hits[0]
         fn = os.path.join(a.dir, "kernel-appended.dtb")
         with open(fn, "wb") as f:
             f.write(blob[off:off + tot])
@@ -278,11 +351,18 @@ def cmd_unpack(a):
 
 
 def cmd_pack(a):
+    if a.header_version is not None and a.header_version not in (0, 1, 2):
+        print("!! --header-version 非法: %d（只支持 0、1、2）" % a.header_version)
+        return 2
     b = BootImg()
     if a.template:
         t = BootImg.load(a.template)
         b.page_size = t.page_size
-        b.header_version = max(t.header_version, a.header_version or 0)
+        if a.header_version is not None and a.header_version != t.header_version:
+            print("!! --header-version %d 与模板 header_version %d 不一致" %
+                  (a.header_version, t.header_version))
+            return 2
+        b.header_version = t.header_version
         b.kernel_addr = t.kernel_addr or DEF_KERNEL_ADDR
         b.ramdisk_addr = t.ramdisk_addr or DEF_RAMDISK_ADDR
         b.second_addr = t.second_addr
@@ -292,6 +372,7 @@ def cmd_pack(a):
         b.os_version = t.os_version
         b.cmdline = t.cmdline
         b.extra_cmdline = t.extra_cmdline
+        b.trailing = t.trailing
         print("== 模板 %s：page=%d hdr=%d kernel@0x%x ramdisk@0x%x tags@0x%x dtb@0x%x" %
               (os.path.basename(a.template), b.page_size, b.header_version,
                b.kernel_addr, b.ramdisk_addr, b.tags_addr, b.dtb_addr))
@@ -310,7 +391,12 @@ def cmd_pack(a):
     b.ramdisk_size = len(b.ramdisk)
     b.second = read(a.second) if a.second else b""
     b.second_size = len(b.second)
-    b.recovery_dtbo = read(a.recovery_dtbo) if a.recovery_dtbo else b""
+    if a.recovery_dtbo:
+        b.recovery_dtbo = read(a.recovery_dtbo)
+    elif a.template and t.header_version >= 1 and t.recovery_dtbo_size > 0:
+        b.recovery_dtbo = t.recovery_dtbo
+    else:
+        b.recovery_dtbo = b""
     b.recovery_dtbo_size = len(b.recovery_dtbo)
 
     if a.append_dtb:
@@ -326,6 +412,10 @@ def cmd_pack(a):
         b.dtb = read(a.dtb)
         b.dtb_size = len(b.dtb)
         if b.header_version < 2:
+            if a.header_version is not None and a.header_version < 2:
+                print("!! --header-version %d esplicito, ma --dtb impone header v2: "
+                      "usa --append-dtb per un v0/v1" % a.header_version)
+                return 2
             b.header_version = 2
     else:
         b.dtb = b""
@@ -338,6 +428,10 @@ def cmd_pack(a):
         b.extra_cmdline = cb[512:1536]
     if a.name:
         b.name = a.name.encode()[:16]
+
+    if a.recovery_dtbo and b.header_version < 1:
+        print("!! --recovery-dtbo non supportato con header v0: serve --header-version 1 o 2")
+        return 2
 
     out = b.pack()
     with open(a.output, "wb") as f:
@@ -358,6 +452,11 @@ def cmd_pack(a):
     chk(v.dtb_size == b.dtb_size, "dtb_size=%d" % v.dtb_size)
     chk(v.header_version == b.header_version, "header_version=%d" % v.header_version)
     chk(v.cmdline_str() == b.cmdline_str(), "cmdline=%r" % v.cmdline_str())
+    if b.header_version >= 1:
+        chk(v.recovery_dtbo_size == b.recovery_dtbo_size,
+            "recovery_dtbo_size=%d" % v.recovery_dtbo_size)
+        chk(v.recovery_dtbo_offset == b.recovery_dtbo_offset,
+            "recovery_dtbo_offset=%d" % v.recovery_dtbo_offset)
     if v.dtb_size:
         chk(v.dtb[:4] == FDT_MAGIC, "dtb 段是合法 FDT")
     if v.embedded_dtbs()[0]:

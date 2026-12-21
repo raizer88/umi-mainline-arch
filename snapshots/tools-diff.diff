@@ -1,0 +1,157 @@
+﻿diff --git a/tools/bootimg.py b/tools/bootimg.py
+index 10bc6cb..bde61ec 100644
+--- a/tools/bootimg.py
++++ b/tools/bootimg.py
+@@ -79,7 +79,7 @@ class BootImg:
+     def parse(cls, data):
+         b = cls()
+         b.raw = data
+-        if len(data) < 4096 or data[:8] != MAGIC:
++        if len(data) < 1632 or data[:8] != MAGIC:
+             raise ValueError("不是 Android boot image（magic 不对）")
+         (b.magic,
+          b.kernel_size, b.kernel_addr,
+@@ -88,6 +88,10 @@ class BootImg:
+          b.tags_addr, b.page_size,
+          b.header_version, b.os_version,
+          b.name, b.cmdline, b.id, b.extra_cmdline) = struct.unpack_from("<8s10I16s512s32s1024s", data, 0)
++        if b.page_size < 2048 or b.page_size & (b.page_size - 1):
++            raise ValueError("page_size 非法: %d（必须是 >= 2048 的 2 的幂）" % b.page_size)
++        if len(data) < b.page_size:
++            raise ValueError("文件长度 %d 小于 page_size %d" % (len(data), b.page_size))
+         if b.header_version >= 1:
+             (b.recovery_dtbo_size, b.recovery_dtbo_offset, b.header_size) = struct.unpack_from("<IQI", data, 1632)
+         else:
+@@ -103,6 +107,7 @@ class BootImg:
+         b.ramdisk = data[off:off + b.ramdisk_size]; off += align(b.ramdisk_size, p)
+         b.second = data[off:off + b.second_size]; off += align(b.second_size, p)
+         if b.header_version >= 1:
++            b.recovery_dtbo = data[off:off + b.recovery_dtbo_size]
+             off += align(b.recovery_dtbo_size, p)
+         if b.header_version >= 2:
+             b.dtb = data[off:off + b.dtb_size]; off += align(b.dtb_size, p)
+@@ -204,6 +209,8 @@ class BootImg:
+     # ---------------------------------------------------------------- pack
+     def pack(self):
+         p = self.page_size
++        if p < 2048 or p & (p - 1):
++            raise ValueError("page_size 非法: %d（必须是 >= 2048 的 2 的幂）" % p)
+         parts = [self.kernel, self.ramdisk, self.second, self.recovery_dtbo]
+         if self.header_version >= 2:
+             parts.append(self.dtb)
+@@ -213,13 +220,15 @@ class BootImg:
+         body = b"".join(parts)
+ 
+         sha = hashlib.sha1()
+-        for d, n in ((self.kernel, self.kernel_size), (self.ramdisk, self.ramdisk_size),
+-                     (self.second, self.second_size), (self.recovery_dtbo, self.recovery_dtbo_size)):
++        fields = [(self.kernel, self.kernel_size), (self.ramdisk, self.ramdisk_size),
++                  (self.second, self.second_size)]
++        if self.header_version >= 1:
++            fields.append((self.recovery_dtbo, self.recovery_dtbo_size))
++        if self.header_version >= 2:
++            fields.append((self.dtb, self.dtb_size))
++        for d, n in fields:
+             sha.update(d)
+             sha.update(struct.pack("<I", n))
+-        if self.header_version >= 2:
+-            sha.update(self.dtb)
+-            sha.update(struct.pack("<I", self.dtb_size))
+         self.id = sha.digest()
+ 
+         head = struct.pack("<8s10I16s512s32s1024s",
+@@ -238,6 +247,8 @@ class BootImg:
+                                 1660 if self.header_version >= 2 else 1648)
+         if self.header_version >= 2:
+             head += struct.pack("<IQ", self.dtb_size, self.dtb_addr)
++        if len(head) > p:
++            raise ValueError("header %d 字节超过 page_size %d，会覆盖 kernel" % (len(head), p))
+         head = head.ljust(p, b"\0")
+         return head + body + self.trailing
+ 
+@@ -268,7 +279,10 @@ def cmd_unpack(a):
+     if b.embedded_dtbs()[0] and not b.dtb_size:
+         blob = b.kernel
+         if blob[:2] == GZIP_MAGIC:
+-            blob = gzip.decompress(blob)
++            # Image.gz-dtb: 用 decompressobj 停在第一个 gzip 成员末尾，
++            # 再把 unused_data（追加的 DTB）接回来，与 embedded_dtbs() 一致。
++            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
++            blob = d.decompress(blob) + d.flush() + d.unused_data
+         off, tot = b.embedded_dtbs()[0][0]
+         fn = os.path.join(a.dir, "kernel-appended.dtb")
+         with open(fn, "wb") as f:
+@@ -292,6 +306,7 @@ def cmd_pack(a):
+         b.os_version = t.os_version
+         b.cmdline = t.cmdline
+         b.extra_cmdline = t.extra_cmdline
++        b.trailing = t.trailing
+         print("== 模板 %s：page=%d hdr=%d kernel@0x%x ramdisk@0x%x tags@0x%x dtb@0x%x" %
+               (os.path.basename(a.template), b.page_size, b.header_version,
+                b.kernel_addr, b.ramdisk_addr, b.tags_addr, b.dtb_addr))
+@@ -326,6 +341,10 @@ def cmd_pack(a):
+         b.dtb = read(a.dtb)
+         b.dtb_size = len(b.dtb)
+         if b.header_version < 2:
++            if a.header_version is not None and a.header_version < 2:
++                print("!! --header-version %d esplicito, ma --dtb impone header v2: "
++                      "usa --append-dtb per un v0/v1" % a.header_version)
++                return 2
+             b.header_version = 2
+     else:
+         b.dtb = b""
+diff --git a/tools/pack-umi.py b/tools/pack-umi.py
+index 33e9df8..9d60841 100644
+--- a/tools/pack-umi.py
++++ b/tools/pack-umi.py
+@@ -31,6 +31,7 @@ import os
+ import struct
+ import subprocess
+ import sys
++import zlib
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from bootimg import BootImg, DEF_DTB_ADDR  # noqa: E402
+@@ -75,7 +76,11 @@ def check_kernel_payload(blob, what="kernel"):
+     problems = []
+     if blob[:2] == GZIP_MAGIC:
+         try:
+-            img = gzip.decompress(blob)
++            # Image.gz-dtb（--dtb-mode v0-append）的 DTB 挂在 gzip 流后面：gzip.decompress()
++            # 会把 FDT 当成第二个 gzip 成员然后报 BadGzipFile，看起来像镜像坏了，其实正常。
++            # 只解第一个成员，尾部留在 unused_data（与 bootimg.embedded_dtbs() 同一配方）。
++            d = zlib.decompressobj(16 + zlib.MAX_WBITS)   # 16 = 按 gzip 头解析
++            img = d.decompress(blob) + d.flush()
+         except Exception as e:                      # noqa: BLE001
+             problems.append("%s 是 gzip 但解压失败：%s" % (what, e))
+             return problems
+@@ -160,6 +165,9 @@ def main():
+     b.dtb_addr = DEF_DTB_ADDR
+     b.cmdline = (a.cmdline or DEFAULT_CMDLINE).encode()
+     b.name = b"umi-mainline"
++    # 没有模板也要给 os_version：ABL 的 boot_verify 会看它（原厂 13.0.0 = 436208003）。
++    # 以前只有 --template 分支才赋值，默认路径写进头里的就是 0。
++    b.os_version = 436208003
+ 
+     if a.template:
+         t = BootImg.load(a.template)
+@@ -167,6 +175,9 @@ def main():
+               % (os.path.basename(a.template), t.page_size, t.header_version,
+                  t.kernel_addr, t.ramdisk_addr, t.tags_addr, t.dtb_addr))
+         print("   模板 cmdline: %r" % t.cmdline_str())
++        if not a.cmdline:                    # 显式 --cmdline 优先，否则继承原厂模板
++            b.cmdline = t.cmdline
++            b.extra_cmdline = t.extra_cmdline
+         b.page_size = t.page_size or 4096
+         b.os_version = t.os_version          # ★ ABL 的 boot_verify 会看这个；原厂 13.0.0
+         b.name = b""                         # 原厂 name 是空的，别给自己加变量
+@@ -239,6 +250,9 @@ def main():
+         print("      真正生效的是编译进 Image 的那一份。要改 cmdline 必须重编内核。")
+         print("下一步（手机进 fastboot 后）：")
+         print("    fastboot boot %s" % os.path.basename(out))
++    else:
++        os.unlink(out)
++        print("== 已删除自检失败的 %s（不可刷写）" % out)
+     return 0 if ok else 4
+ 
+ 

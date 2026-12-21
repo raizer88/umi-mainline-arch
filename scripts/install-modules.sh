@@ -46,10 +46,19 @@ rm -rf "$MNT/usr/lib/modules/"*
 
 # ARCH/INSTALL_MOD_PATH 决定落点：$MNT/usr/lib/modules/$KVER
 # INSTALL_MOD_STRIP=1 会剥掉调试符号，体积能小一大截
+# 用日志文件而不是管道：管道后 $? 是 tail 的，modules_install 失败会看不见
+MOD_LOG=$(mktemp)
 make -C "$TREE" $TC O="$OUT" \
 	INSTALL_MOD_PATH="$MNT" \
 	INSTALL_MOD_STRIP=1 \
-	modules_install 2>&1 | tail -5
+	modules_install >"$MOD_LOG" 2>&1
+MOD_RC=$?
+tail -5 "$MOD_LOG"
+rm -f "$MOD_LOG"
+if [ "$MOD_RC" -ne 0 ]; then
+	echo "!! modules_install 失败 (rc=$MOD_RC)：镜像里模块不完整、depmod 索引会不一致，停止"
+	exit 3
+fi
 
 echo "== 镜像里的模块："
 ls "$MNT/usr/lib/modules/"

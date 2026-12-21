@@ -11,11 +11,13 @@ while [ "$i" -lt 100 ]; do
     case "$year" in
         ''|*[!0-9]*) year=0 ;;
     esac
-    if [ "$year" -ge 2025 ] && ip route get 1.1.1.1 >/dev/null 2>&1; then
+    ntp=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo no)
+    if [ "$year" -ge 2025 ] && [ "$ntp" = "yes" ] && ip route get 1.1.1.1 >/dev/null 2>&1; then
         exit 0
     fi
     sleep 2
     i=$((i + 1))
 done
 
+echo "attendi_orologio: timeout dopo 200s (year=$year ntp=$ntp) — clock non sincronizzato" >&2
 exit 0

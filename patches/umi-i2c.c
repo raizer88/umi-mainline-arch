@@ -38,121 +38,200 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 
-/*
- * 4 us per half period is a bit under 100 kHz after the GPIO calls.  Slower
- * than the controller can do, but the touch firmware has no minimum and a
- * timing budget that is easy to reason about matters more than throughput.
- */
-#define UMI_I2C_DELAY_US	4
-
 struct umi_i2c {
 	struct device *dev;
 	struct gpio_desc *sda;
 	struct gpio_desc *scl;
 	struct i2c_adapter adap;
 	struct mutex lock;	/* one master, one transfer at a time */
+	unsigned int delay_us;	/* SCL half period, derived from clock-frequency */
 };
 
-static inline void umi_sda_low(struct umi_i2c *u)
+static inline int umi_sda_low(struct umi_i2c *u)
 {
-	gpiod_direction_output(u->sda, 0);
+	int ret = gpiod_direction_output(u->sda, 0);
+
+	if (ret)
+		dev_err_ratelimited(u->dev, "sda low failed: %d\n", ret);
+	return ret;
 }
 
-static inline void umi_sda_release(struct umi_i2c *u)
+static inline int umi_sda_release(struct umi_i2c *u)
 {
-	gpiod_direction_input(u->sda);
+	int ret = gpiod_direction_input(u->sda);
+
+	if (ret)
+		dev_err_ratelimited(u->dev, "sda release failed: %d\n", ret);
+	return ret;
 }
 
-static inline void umi_scl_low(struct umi_i2c *u)
+static inline int umi_scl_low(struct umi_i2c *u)
 {
-	gpiod_direction_output(u->scl, 0);
+	int ret = gpiod_direction_output(u->scl, 0);
+
+	if (ret)
+		dev_err_ratelimited(u->dev, "scl low failed: %d\n", ret);
+	return ret;
 }
 
-static inline void umi_scl_release(struct umi_i2c *u)
+static inline int umi_scl_release(struct umi_i2c *u)
 {
-	gpiod_direction_input(u->scl);
+	int ret = gpiod_direction_input(u->scl);
+	int i;
+
+	if (ret) {
+		dev_err_ratelimited(u->dev, "scl release failed: %d\n", ret);
+		return ret;
+	}
+
+	/*
+	 * Clock stretching: after we let SCL go the slave (FTS controller)
+	 * may keep it low while it is busy.  Wait up to 1 ms for it to come
+	 * back high instead of clocking the next bit into a stretched bus.
+	 */
+	for (i = 0; i < 100; i++) {
+		if (gpiod_get_value(u->scl))
+			return 0;
+		udelay(10);
+	}
+
+	dev_err_ratelimited(u->dev, "scl stuck low (clock stretching)\n");
+	return -ETIMEDOUT;
 }
 
 /* SCL high while SDA goes high -> low: a start condition */
-static void umi_start(struct umi_i2c *u)
+static int umi_start(struct umi_i2c *u)
 {
-	umi_sda_release(u);
-	umi_scl_release(u);
-	udelay(UMI_I2C_DELAY_US);
-	umi_sda_low(u);
-	udelay(UMI_I2C_DELAY_US);
-	umi_scl_low(u);
-	udelay(UMI_I2C_DELAY_US);
+	int ret;
+
+	ret = umi_sda_release(u);
+	if (ret)
+		return ret;
+	ret = umi_scl_release(u);
+	if (ret)
+		return ret;
+	udelay(u->delay_us);
+	ret = umi_sda_low(u);
+	if (ret)
+		return ret;
+	udelay(u->delay_us);
+	ret = umi_scl_low(u);
+	if (ret)
+		return ret;
+	udelay(u->delay_us);
+
+	return 0;
 }
 
-static void umi_stop(struct umi_i2c *u)
+/*
+ * Best effort: try every step so a single failing direction switch does
+ * not leave the bus half-driven, but report the first error seen.
+ */
+static int umi_stop(struct umi_i2c *u)
 {
-	umi_sda_low(u);
-	udelay(UMI_I2C_DELAY_US);
-	umi_scl_release(u);
-	udelay(UMI_I2C_DELAY_US);
-	umi_sda_release(u);
-	udelay(UMI_I2C_DELAY_US);
+	int ret, first = 0;
+
+	ret = umi_sda_low(u);
+	if (ret && !first)
+		first = ret;
+	udelay(u->delay_us);
+	ret = umi_scl_release(u);
+	if (ret && !first)
+		first = ret;
+	udelay(u->delay_us);
+	ret = umi_sda_release(u);
+	if (ret && !first)
+		first = ret;
+	udelay(u->delay_us);
+
+	return first;
 }
 
 /* returns 0 on ACK, -ENXIO on NACK */
 static int umi_write_byte(struct umi_i2c *u, u8 byte)
 {
-	int i, ret = 0;
+	int i, ret = 0, nack;
 
 	for (i = 7; i >= 0; i--) {
 		if (byte & (1 << i))
-			umi_sda_release(u);
+			ret = umi_sda_release(u);
 		else
-			umi_sda_low(u);
-		udelay(UMI_I2C_DELAY_US);
-		umi_scl_release(u);
-		udelay(UMI_I2C_DELAY_US);
-		umi_scl_low(u);
-		udelay(UMI_I2C_DELAY_US);
+			ret = umi_sda_low(u);
+		if (ret)
+			return ret;
+		udelay(u->delay_us);
+		ret = umi_scl_release(u);
+		if (ret)
+			return ret;
+		udelay(u->delay_us);
+		ret = umi_scl_low(u);
+		if (ret)
+			return ret;
+		udelay(u->delay_us);
 	}
 
 	/* release SDA and clock the ninth bit in */
-	umi_sda_release(u);
-	udelay(UMI_I2C_DELAY_US);
-	umi_scl_release(u);
-	udelay(UMI_I2C_DELAY_US);
-	if (gpiod_get_value(u->sda))
-		ret = -ENXIO;	/* NACK */
-	umi_scl_low(u);
-	udelay(UMI_I2C_DELAY_US);
+	ret = umi_sda_release(u);
+	if (ret)
+		return ret;
+	udelay(u->delay_us);
+	ret = umi_scl_release(u);
+	if (ret)
+		return ret;
+	udelay(u->delay_us);
+	nack = gpiod_get_value(u->sda);
+	ret = umi_scl_low(u);
+	if (ret)
+		return ret;
+	udelay(u->delay_us);
 
-	return ret;
+	return nack ? -ENXIO : 0;
 }
 
-static u8 umi_read_byte(struct umi_i2c *u, bool ack)
+static int umi_read_byte(struct umi_i2c *u, bool ack, u8 *val)
 {
 	u8 byte = 0;
-	int i;
+	int i, ret;
 
-	umi_sda_release(u);
+	ret = umi_sda_release(u);
+	if (ret)
+		return ret;
 	for (i = 7; i >= 0; i--) {
-		udelay(UMI_I2C_DELAY_US);
-		umi_scl_release(u);
-		udelay(UMI_I2C_DELAY_US);
+		udelay(u->delay_us);
+		ret = umi_scl_release(u);
+		if (ret)
+			return ret;
+		udelay(u->delay_us);
 		if (gpiod_get_value(u->sda))
 			byte |= (1 << i);
-		umi_scl_low(u);
+		ret = umi_scl_low(u);
+		if (ret)
+			return ret;
 	}
 
 	/* drive ACK for all but the last byte of a read */
 	if (ack)
-		umi_sda_low(u);
+		ret = umi_sda_low(u);
 	else
-		umi_sda_release(u);
-	udelay(UMI_I2C_DELAY_US);
-	umi_scl_release(u);
-	udelay(UMI_I2C_DELAY_US);
-	umi_scl_low(u);
-	udelay(UMI_I2C_DELAY_US);
-	umi_sda_release(u);
+		ret = umi_sda_release(u);
+	if (ret)
+		return ret;
+	udelay(u->delay_us);
+	ret = umi_scl_release(u);
+	if (ret)
+		return ret;
+	udelay(u->delay_us);
+	ret = umi_scl_low(u);
+	if (ret)
+		return ret;
+	udelay(u->delay_us);
+	ret = umi_sda_release(u);
+	if (ret)
+		return ret;
 
-	return byte;
+	*val = byte;
+
+	return 0;
 }
 
 static int umi_xfer_msg(struct umi_i2c *u, struct i2c_msg *msg)
@@ -172,17 +251,59 @@ static int umi_xfer_msg(struct umi_i2c *u, struct i2c_msg *msg)
 	if (msg->flags & I2C_M_RD) {
 		ret = umi_write_byte(u, (msg->addr << 1) | 1);
 		if (ret)
-			return ret;
+			return (ret == -ENXIO &&
+				(msg->flags & I2C_M_IGNORE_NAK)) ? 0 : ret;
 
-		for (i = 0; i < msg->len; i++)
-			msg->buf[i] = umi_read_byte(u, i < msg->len - 1);
+		if (msg->flags & I2C_M_RECV_LEN) {
+			unsigned int cap = msg->len;
+
+			if (cap < 1)
+				return -EINVAL;
+
+			/* the first byte is the block length, ACK it */
+			ret = umi_read_byte(u, true, &msg->buf[0]);
+			if (ret)
+				return ret;
+			if (msg->buf[0] == 0 ||
+			    msg->buf[0] > I2C_SMBUS_BLOCK_MAX)
+				return -EPROTO;
+			/*
+			 * The device length is not allowed to overrun the
+			 * buffer the i2c core declared for this message.
+			 */
+			if (1 + msg->buf[0] > cap) {
+				dev_err_ratelimited(u->dev,
+						    "recv_len %u exceeds buffer %u, rejecting\n",
+						    msg->buf[0], cap);
+				return -EINVAL;
+			}
+			msg->len = 1 + msg->buf[0];
+
+			for (i = 1; i < msg->len; i++) {
+				ret = umi_read_byte(u, i < msg->len - 1,
+						    &msg->buf[i]);
+				if (ret)
+					return ret;
+			}
+		} else {
+			for (i = 0; i < msg->len; i++) {
+				ret = umi_read_byte(u, i < msg->len - 1,
+						    &msg->buf[i]);
+				if (ret)
+					return ret;
+			}
+		}
 	} else {
 		ret = umi_write_byte(u, msg->addr << 1);
 		if (ret)
-			return ret;
+			return (ret == -ENXIO &&
+				(msg->flags & I2C_M_IGNORE_NAK)) ? 0 : ret;
 
 		for (i = 0; i < msg->len && !ret; i++)
 			ret = umi_write_byte(u, msg->buf[i]);
+
+		if (ret == -ENXIO && (msg->flags & I2C_M_IGNORE_NAK))
+			ret = 0;
 	}
 
 	return ret;
@@ -191,21 +312,30 @@ static int umi_xfer_msg(struct umi_i2c *u, struct i2c_msg *msg)
 static int umi_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 {
 	struct umi_i2c *u = i2c_get_adapdata(adap);
-	int i, ret = 0;
+	int i, ret = 0, stop_ret;
 
 	if (num < 1)
 		return -EINVAL;
 
 	mutex_lock(&u->lock);
 
-	umi_start(u);
-	for (i = 0; i < num && !ret; i++) {
-		/* a start between messages is the repeated start the chip wants */
-		if (i)
-			umi_start(u);
-		ret = umi_xfer_msg(u, &msgs[i]);
+	ret = umi_start(u);
+	if (!ret) {
+		for (i = 0; i < num && !ret; i++) {
+			/* a start between messages is the repeated start the chip wants */
+			if (i) {
+				ret = umi_start(u);
+				if (ret)
+					break;
+			}
+			ret = umi_xfer_msg(u, &msgs[i]);
+		}
 	}
-	umi_stop(u);
+
+	/* best effort: always release the bus, but keep the first error */
+	stop_ret = umi_stop(u);
+	if (!ret)
+		ret = stop_ret;
 
 	mutex_unlock(&u->lock);
 
@@ -222,10 +352,18 @@ static const struct i2c_algorithm umi_i2c_algo = {
 	.functionality	= umi_i2c_func,
 };
 
-static void umi_i2c_set_idle(struct umi_i2c *u)
+static int umi_i2c_set_idle(struct umi_i2c *u)
 {
-	umi_sda_release(u);
-	umi_scl_release(u);
+	int ret;
+
+	ret = umi_sda_release(u);
+	if (ret)
+		return ret;
+	ret = umi_scl_release(u);
+	if (ret)
+		return ret;
+
+	return 0;
 }
 
 static int umi_i2c_probe(struct platform_device *pdev)
@@ -241,19 +379,34 @@ static int umi_i2c_probe(struct platform_device *pdev)
 
 	u->dev = dev;
 
-	u->sda = devm_gpiod_get(dev, "sda", GPIOD_OUT_HIGH);
+	u->sda = devm_gpiod_get(dev, "sda", GPIOD_ASIS);
 	if (IS_ERR(u->sda))
 		return dev_err_probe(dev, PTR_ERR(u->sda), "no sda gpio\n");
 
-	u->scl = devm_gpiod_get(dev, "scl", GPIOD_OUT_HIGH);
+	u->scl = devm_gpiod_get(dev, "scl", GPIOD_ASIS);
 	if (IS_ERR(u->scl))
 		return dev_err_probe(dev, PTR_ERR(u->scl), "no scl gpio\n");
 
-	umi_i2c_set_idle(u);
+	ret = umi_i2c_set_idle(u);
+	if (ret)
+		dev_warn(dev, "cannot put the bus idle: %d\n", ret);
 
 	mutex_init(&u->lock);
 
-	of_property_read_u32(dev->of_node, "clock-frequency", &freq);
+	/*
+	 * The GPIO direction switches cost roughly 2 us per half period on top
+	 * of the delay, so aim 2 us under the requested half period and clamp
+	 * to what a bit-banged bus can actually reach: asking for 400 kHz ends
+	 * up near 166 kHz and the log says so.
+	 */
+	if (of_property_read_u32(dev->of_node, "clock-frequency", &freq))
+		freq = I2C_MAX_STANDARD_MODE_FREQ;
+	if (!freq)
+		freq = I2C_MAX_STANDARD_MODE_FREQ;
+	u->delay_us = 500000 / freq;
+	if (u->delay_us > 2)
+		u->delay_us -= 2;
+	u->delay_us = clamp(u->delay_us, 1U, 100U);
 
 	u->adap.owner = THIS_MODULE;
 	u->adap.algo = &umi_i2c_algo;
@@ -269,8 +422,8 @@ static int umi_i2c_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot register adapter\n");
 
-	dev_info(dev, "bit-banged i2c bus ready (%u Hz), gpio sda %d scl %d\n",
-		 freq ? freq : 100000,
+	dev_info(dev, "bit-banged i2c bus ready (%u Hz requested, ~%u Hz at %u us), gpio sda %d scl %d\n",
+		 freq, 1000000 / (2 * u->delay_us + 4), u->delay_us,
 		 desc_to_gpio(u->sda), desc_to_gpio(u->scl));
 
 	return 0;

@@ -49,6 +49,11 @@ if ! command -v rustc >/dev/null 2>&1 || ! command -v bindgen >/dev/null 2>&1; t
 	echo "!! 没有 Rust 工具链（rustc / bindgen）—— drm_panic 的二维码会被静默关掉。"
 	echo "   装： wsl -d umi -u root -- sh $WS/scripts/install-rust.sh"
 	echo "   或者： scripts/set-console-path.sh simplefb 并去掉 config/umi.config 里的 CONFIG_RUST/QR 相关行"
+	if grep -q '^CONFIG_RUST=y' "$WS/config/umi.config" 2>/dev/null; then
+		echo "!! 但 config/umi.config 要求 CONFIG_RUST=y：没有工具链时 RUST/QR 符号会被 Kconfig 静默丢弃，"
+		echo "   编出来的 kernel 不会有二维码。先装工具链，或显式去掉 CONFIG_RUST/QR 再继续。"
+		exit 3
+	fi
 	RUST_OK=0
 else
 	echo "== Rust: $(rustc --version 2>/dev/null) / $(bindgen --version 2>/dev/null) / LIBCLANG_PATH=${LIBCLANG_PATH:-<默认>}"
@@ -59,7 +64,7 @@ mkdir -p "$WS/out"
 
 echo "== [1/6] 同步 DTS 和面板驱动到内核树"
 for f in sm8250-xiaomi-umi-common.dtsi sm8250-xiaomi-umi.dts sm8250-xiaomi-umi-plus.dts umi-dtbo-stubs.dtsi xiaomi-umi-panels.dtsi sm8250-xiaomi-umi-touch.dtsi sm8250-xiaomi-umi-wifi.dts xiaomi-umi-battery.dtsi sm8250-xiaomi-umi-audio.dtsi; do
-	[ -f "$WS/dts/$f" ] || continue
+	[ -f "$WS/dts/$f" ] || { echo "!! 缺少 DTS 源文件: $WS/dts/$f"; exit 1; }
 	cp -f "$WS/dts/$f" "$TREE/arch/arm64/boot/dts/qcom/$f"
 done
 
@@ -69,7 +74,7 @@ done
 PANEL_DST="$TREE/drivers/gpu/drm/panel/panel-xiaomi-umi.c"
 cp -f "$WS/patches/panel-xiaomi-umi.c" "$PANEL_DST"
 PANEL_K="$TREE/drivers/gpu/drm/panel/Kconfig"
-if ! grep -q 'DRM_PANEL_XIAOMI_UMI' "$PANEL_K"; then
+if ! grep -q '^config DRM_PANEL_XIAOMI_UMI' "$PANEL_K"; then
 	cat >> "$PANEL_K" <<'EOF'
 
 config DRM_PANEL_XIAOMI_UMI
@@ -88,33 +93,14 @@ config DRM_PANEL_XIAOMI_UMI
 EOF
 fi
 PANEL_MK="$TREE/drivers/gpu/drm/panel/Makefile"
-grep -q 'panel-xiaomi-umi' "$PANEL_MK" || \
+grep -q '^obj-.*panel-xiaomi-umi\.o' "$PANEL_MK" || \
 	printf 'obj-$(CONFIG_DRM_PANEL_XIAOMI_UMI)\t+= panel-xiaomi-umi.o\n' >> "$PANEL_MK"
 
-# ---- 触摸驱动：patches/fts-umi.c -> drivers/input/touchscreen/ ----
-FTS_DST="$TREE/drivers/input/touchscreen/fts-umi.c"
-cp -f "$WS/patches/fts-umi.c" "$FTS_DST"
 FTS_K="$TREE/drivers/input/touchscreen/Kconfig"
-if ! grep -q 'TOUCHSCREEN_FTS_UMI' "$FTS_K"; then
-	cat >> "$FTS_K" <<'EOF'
-
-config TOUCHSCREEN_FTS_UMI
-	tristate "STMicroelectronics FTS touchscreen (Xiaomi Mi 10)"
-	depends on I2C
-	depends on OF
-	help
-	  Minimal driver for the STMicroelectronics FTS touch controller
-	  found on the Xiaomi Mi 10 ("umi"), sitting on i2c13 at 0x49.
-	  Firmware and configuration live in the controller's own flash,
-	  so neither a firmware blob nor a regulator is touched.
-EOF
-fi
 FTS_MK="$TREE/drivers/input/touchscreen/Makefile"
-grep -q 'fts-umi' "$FTS_MK" || \
-	printf 'obj-$(CONFIG_TOUCHSCREEN_FTS_UMI)\t+= fts-umi.o\n' >> "$FTS_MK"
 
 # ---- 触摸驱动选择 ----
-#   TOUCH=fts521 （默认）主线移植版，走标准 i2c_transfer + umi-i2c 适配器
+#   TOUCH=fts521 （默认）主线移植版，走标准 i2c_transfer（GENI &i2c13）
 #   TOUCH=stfts        厂商 5.2.4 驱动，取自 zhaoyuanwang123/armbian 的
 #                      patch/kernel/archive/sm8250-7.2/0043-…patch
 #                      （带 FW_UPDATE_ON_PROBE / PRE_SAVED_METHOD / FOD）
@@ -138,7 +124,7 @@ if [ "$TOUCH_SEL" = stfts ]; then
 fi
 
 # ---- 参考实现：sm7150-mainline 的 fts521（主线 ST FTS5 驱动）----
-# 它只通过标准 i2c_transfer() 说话，所以配 umi-i2c 那个 bit-bang 适配器用。
+# 它只通过标准 i2c_transfer() 说话，直接走 GENI 的 &i2c13。
 # 目的不是替换 fts-umi，而是拿一份「别处已经跑通的主线实现」去 probe 同一颗芯片：
 # 要么它直接能用，要么它同样失败 —— 那软件面就真的到头了。
 REF_SRC="$WS/fts521"
@@ -146,11 +132,10 @@ if [ -d "$REF_SRC" ] && [ "$TOUCH_SEL" != stfts ]; then
 	REF_DST="$TREE/drivers/input/touchscreen/fts521"
 	rm -rf "$REF_DST"
 	mkdir -p "$REF_DST/fts_lib"
-	cp -f "$REF_SRC/Kconfig" "$REF_SRC/Makefile" "$REF_DST"/ 2>/dev/null
-	cp -f "$REF_SRC/fts.c" "$REF_SRC/fts.h" "$REF_DST"/ 2>/dev/null
-	cp -f "$REF_SRC/fts_lib/"* "$REF_DST/fts_lib"/ 2>/dev/null
-	cp -f "$WS/patches/umi-i2c.c" "$TREE/drivers/input/touchscreen/umi-i2c.c"
-	if ! grep -q 'TOUCHSCREEN_ST_FTS_V521' "$FTS_K"; then
+	cp -f "$REF_SRC/Kconfig" "$REF_SRC/Makefile" "$REF_DST"/
+	cp -f "$REF_SRC/fts.c" "$REF_SRC/fts.h" "$REF_DST"/
+	cp -f "$REF_SRC/fts_lib/"* "$REF_DST/fts_lib"/
+	if ! grep -q '^config TOUCHSCREEN_ST_FTS_V521' "$FTS_K"; then
 		cat >> "$FTS_K" <<'EOF'
 
 config TOUCHSCREEN_ST_FTS_V521
@@ -160,20 +145,10 @@ config TOUCHSCREEN_ST_FTS_V521
 	help
 	  Mainline driver for the ST FTS5 controller family, taken from the
 	  sm7150-mainline port of the ST driver.  Plain i2c_transfer() only.
-
-config I2C_UMI_BITBANG
-	tristate "Bit-banged i2c adapter for the Xiaomi Mi 10 touch bus"
-	depends on I2C
-	depends on GPIOLIB
-	help
-	  Exposes the two touch bus pins as a real i2c_adapter so that standard
-	  i2c drivers can probe the controller at 0x49.
 EOF
 	fi
-	grep -q 'fts521/' "$FTS_MK" || \
+	grep -q '^obj-.*fts521/' "$FTS_MK" || \
 		printf 'obj-$(CONFIG_TOUCHSCREEN_ST_FTS_V521)\t+= fts521/\n' >> "$FTS_MK"
-	grep -q 'umi-i2c' "$FTS_MK" || \
-		printf 'obj-$(CONFIG_I2C_UMI_BITBANG)\t+= umi-i2c.o\n' >> "$FTS_MK"
 fi
 # ---- 电量计 / 充电：power/*.c -> drivers/power/supply/ ----
 # 驱动来源：zhaoyuanwang123/armbian 的 sm8250-7.2 补丁 0024/0025（qcom_fg）、
@@ -184,10 +159,10 @@ PWR_SRC="$WS/power"
 if [ -d "$PWR_SRC" ]; then
 	PWR_DST="$TREE/drivers/power/supply"
 	cp -f "$PWR_SRC/qcom_fg.c" "$PWR_SRC/qcom_pm8150b_charger.c" \
-	      "$PWR_SRC/bq25970_charger.c" "$PWR_SRC/bq25970_reg.h" "$PWR_DST"/ 2>/dev/null || true
+	      "$PWR_SRC/bq25970_charger.c" "$PWR_SRC/bq25970_reg.h" "$PWR_DST"/
 	PWR_K="$PWR_DST/Kconfig"
 	PWR_MK="$PWR_DST/Makefile"
-	if ! grep -q 'BATTERY_QCOM_FG' "$PWR_K"; then
+	if ! grep -q '^config BATTERY_QCOM_FG' "$PWR_K"; then
 		cat >> "$PWR_K" <<'EOF'
 
 config BATTERY_QCOM_FG
@@ -210,14 +185,14 @@ config CHARGER_BQ25970
 	  TI BQ25970 40W fast charger found in the Mi 10.
 EOF
 	fi
-	grep -q 'qcom_fg' "$PWR_MK"        || printf 'obj-$(CONFIG_BATTERY_QCOM_FG)\t+= qcom_fg.o\n' >> "$PWR_MK"
-	grep -q 'qcom_pm8150b_charger' "$PWR_MK" || \
+	grep -q '^obj-.*qcom_fg\.o' "$PWR_MK"        || printf 'obj-$(CONFIG_BATTERY_QCOM_FG)\t+= qcom_fg.o\n' >> "$PWR_MK"
+	grep -q '^obj-.*qcom_pm8150b_charger\.o' "$PWR_MK" || \
 		printf 'obj-$(CONFIG_CHARGER_QCOM_SMB5)\t+= qcom_pm8150b_charger.o\n' >> "$PWR_MK"
-	grep -q 'bq25970_charger' "$PWR_MK" || \
+	grep -q '^obj-.*bq25970_charger\.o' "$PWR_MK" || \
 		printf 'obj-$(CONFIG_CHARGER_BQ25970)\t+= bq25970_charger.o\n' >> "$PWR_MK"
 	python3 "$WS/patches/power-supply-charging-enabled.py" \
 		"$TREE/include/linux/power_supply.h" \
-		"$PWR_DST/power_supply_sysfs.c" || echo "   !! power_supply 属性补丁没打上"
+		"$PWR_DST/power_supply_sysfs.c" || exit 2
 fi
 
 # ---- 电量计 / 充电 ---- end
@@ -231,7 +206,7 @@ fi
 #   geni_i2c a94000.i2c: error -ENODEV: Failed to setup GPI DMA mode
 if [ -f "$TREE/drivers/dma/qcom/gpi.c" ]; then
 	python3 "$WS/patches/gpi-sm8250-ee-offset.py" \
-		"$TREE/drivers/dma/qcom/gpi.c" || echo "   !! gpi 补丁没打上"
+		"$TREE/drivers/dma/qcom/gpi.c" || exit 2
 fi
 
 # ---- shared-GPIO：7.x 不能对 reserved 行做代理 ----
@@ -240,7 +215,7 @@ fi
 # -EINVAL 后整个 gpiochip 注册失败，GPIO/i2c/触摸全挂。
 if [ -f "$TREE/drivers/gpio/gpiolib-shared.c" ]; then
 	python3 "$WS/patches/gpiolib-shared-reserved-guard.py" \
-		"$TREE/drivers/gpio/gpiolib-shared.c" || echo "   !! shared-gpio 补丁没打上"
+		"$TREE/drivers/gpio/gpiolib-shared.c" || exit 2
 fi
 
 MK=$TREE/arch/arm64/boot/dts/qcom/Makefile
@@ -291,7 +266,24 @@ if [ -n "${EXTRA_CONFIG:-}" ]; then
 		/*) ;;
 		*) EXTRA_CONFIG="$WS/$EXTRA_CONFIG" ;;
 	esac
-	cat "$EXTRA_CONFIG" >> "$OUT/.config"
+	: > "$FRAG"
+	badfrag=0
+	while IFS= read -r line; do
+		case "$line" in
+		CONFIG_*=*) printf '%s\n' "$line" >> "$FRAG" ;;
+		"# CONFIG_"*" is not set") printf '%s\n' "$line" >> "$FRAG" ;;
+		"# CONFIG_"*" is not set"[!\ ]*|"# CONFIG_"*" is not set "*)
+			echo "   !! 非法指令（后面多了字符，会被 kconfig 当注释跳过）："
+			echo "      $line"
+			echo "      → 改成独占一行的 '# CONFIG_XXX is not set'"
+			badfrag=1 ;;
+		esac
+	done < "$EXTRA_CONFIG"
+	if [ "$badfrag" = 1 ]; then
+		echo "!! $EXTRA_CONFIG 里有非法指令，先修再编译"
+		exit 2
+	fi
+	cat "$FRAG" >> "$OUT/.config"
 fi
 # TOUCH=stfts：换掉 umi.config 里的主线触摸选项（后写的覆盖前面的）
 if [ "${TOUCH_SEL:-fts521}" = stfts ]; then
@@ -328,7 +320,26 @@ check_v() {          # check_v 符号 期望值
 	v=$(cfgval "$1")
 	[ "$v" = "$2" ] && echo "   OK   $1=$2" || { echo "   FAIL $1=$v（应为 $2）"; fail=1; }
 }
-for s in SERIAL_QCOM_GENI SERIAL_QCOM_GENI_CONSOLE DRM_SIMPLEDRM DRM \
+# 出字路线二选一：FB_SIMPLE 在 Kconfig 里 depends on !DRM_SIMPLEDRM，
+# set-console-path.sh 会在两者之间切换。只读取 olddefconfig 之后的 $OUT/.config；
+# 恰好一个 =y，另一个必须关闭（和 check_n 一样，y/m 都算开启）。
+check_console_path() {
+	drm_simpledrm=$(cfgval DRM_SIMPLEDRM)
+	fb_simple=$(cfgval FB_SIMPLE)
+	case "$drm_simpledrm:$fb_simple" in
+	y:y|y:m|m:y|m:m)
+		echo "   FAIL DRM_SIMPLEDRM=$drm_simpledrm 和 FB_SIMPLE=$fb_simple 同时开启（两者互斥，只能选一条出字路线）"
+		fail=1 ;;
+	y:*)
+		echo "   OK   DRM_SIMPLEDRM=y（FB_SIMPLE=$fb_simple 关闭）" ;;
+	*:y)
+		echo "   OK   FB_SIMPLE=y（DRM_SIMPLEDRM=$drm_simpledrm 关闭）" ;;
+	*)
+		echo "   FAIL DRM_SIMPLEDRM=$drm_simpledrm、FB_SIMPLE=$fb_simple：两者必须恰好启用一个（=y）"
+		fail=1 ;;
+	esac
+}
+for s in SERIAL_QCOM_GENI SERIAL_QCOM_GENI_CONSOLE DRM \
            FRAMEBUFFER_CONSOLE VT_CONSOLE PSTORE_RAM SCSI_UFS_QCOM \
            USB_DWC3_QCOM REGULATOR_QCOM_RPMH PINCTRL_SM8250 QCOM_WDT \
            DRM_PANIC BLK_DEV_INITRD RD_GZIP ARM64_ERRATUM_1508412 ARM_PSCI_CPUIDLE \
@@ -346,24 +357,22 @@ check_y DRM_PANEL_XIAOMI_UMI
 if [ "${TOUCH:-fts521}" = stfts ]; then
 	check_y TOUCHSCREEN_ST_FTS
 else
-	check_y I2C_UMI_BITBANG
 	check_y TOUCHSCREEN_ST_FTS_V521
 fi
 check_y I2C_QCOM_GENI
 check_y QCOM_GPI_DMA
+check_console_path
 # 「必须关掉」的（y 或 m 都算失败）
 # 注意不含 CPU_IDLE：drivers/acpi/Kconfig:269 的 ACPI_PROCESSOR 会 select 它，关不掉。
 # 关掉 ARM_PSCI_CPUIDLE 就等于关掉了 arm64/DT 下唯一会注册的 cpuidle 驱动。
-for s in FB_SIMPLE RANDOMIZE_BASE WERROR; do
+for s in RANDOMIZE_BASE WERROR; do
 	check_n "$s"
 done
-if [ "${ALLOW_CPUFREQ:-0}" = 1 ]; then
-	echo "   WARN QCOM_CPR/ARM_QCOM_CPUFREQ_HW enabled (experimental CPU scaling)"
-else
-	for s in QCOM_CPR ARM_QCOM_CPUFREQ_HW; do
-		check_n "$s"
-	done
-fi
+# CPR/cpufreq-hw are part of the default config since 2026-12-21.
+# ALLOW_CPUFREQ is kept only as a no-op for old command lines.
+for s in QCOM_CPR ARM_QCOM_CPUFREQ_HW; do
+	check_y "$s"
+done
 # SMMU bypass：6.12 上还能在编译期关掉，7.x 起它变成 default y 且只在
 # CONFIG_EXPERT 下可见，写 "# ... is not set" 会被 olddefconfig 改回去。
 # 真正生效的开关是 cmdline 里的 arm-smmu.disable_bypass=0，所以这里按它判断。
@@ -397,21 +406,26 @@ fi
 
 echo "== [5/6] 编译（-j$JOBS, TC=$TC）"
 # 先删旧产物：编译失败时下面的存在性检查才能真的报错（踩过：编挂了却拿旧 Image.gz 打包）
-rm -f "$OUT/arch/arm64/boot/Image.gz" "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi.dtb"
-( make -C "$TREE" $MAKEFLAGS_TC O="$OUT" -j"$JOBS" Image.gz dtbs modules ) 2>&1 | tee "$OUT/build.log" | tail -25
-# tee 之后 make 的退出码在 POSIX sh 里拿不到，用产物判断
+rm -f "$OUT/arch/arm64/boot/Image.gz" "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi.dtb" \
+      "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-plus.dtb" "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-wifi.dtb"
+rc=0
+( make -C "$TREE" $MAKEFLAGS_TC O="$OUT" -j"$JOBS" Image.gz dtbs modules ) >"$OUT/build.log" 2>&1 || rc=$?
+tail -25 "$OUT/build.log"
+# POSIX sh 管道里拿不到 make 退出码（旧写法 $? 是 tail 的）：rc 非 0 直接失败，
+# 下面的产物存在性检查只作兜底，不再单独决定成败
+[ "$rc" -eq 0 ] || { echo "!! 编译失败：make 退出码 $rc（完整日志 $OUT/build.log）"; exit 3; }
 for p in "$OUT/arch/arm64/boot/Image.gz" \
-         "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi.dtb"; do
+         "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi.dtb" \
+         "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-plus.dtb" \
+         "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-wifi.dtb"; do
 	[ -s "$p" ] || { echo "!! 编译失败：缺少 $p（完整日志 $OUT/build.log）"; exit 3; }
 done
 
 echo "== [6/6] 收集产物到 $WS/out"
 cp -f "$OUT/arch/arm64/boot/Image.gz"      "$WS/out/Image.gz"
 cp -f "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi.dtb"      "$WS/out/sm8250-xiaomi-umi.dtb"
-[ -f "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-plus.dtb" ] && \
-	cp -f "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-plus.dtb" "$WS/out/sm8250-xiaomi-umi-plus.dtb"
-[ -f "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-wifi.dtb" ] && \
-	cp -f "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-wifi.dtb" "$WS/out/sm8250-xiaomi-umi-wifi.dtb"
+cp -f "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-plus.dtb" "$WS/out/sm8250-xiaomi-umi-plus.dtb"
+cp -f "$OUT/arch/arm64/boot/dts/qcom/sm8250-xiaomi-umi-wifi.dtb" "$WS/out/sm8250-xiaomi-umi-wifi.dtb"
 cp -f "$OUT/.config" "$WS/out/config-effective"
 ls -l "$WS/out" | sed -n '1,20p'
 echo "== 完成"

@@ -15,8 +15,12 @@
 #
 #   simplefb（最朴素的退路）
 #       CONFIG_FB + CONFIG_FB_SIMPLE + FRAMEBUFFER_CONSOLE
-#       少几层（不经过 DRM core/KMS/GEM），但没有 drm_panic，
-#       而且 Kconfig 里 FB_SIMPLE 带 "depends on !DRM_SIMPLEDRM"，两者互斥。
+#       注意：这里只切 CONFIG_DRM_SIMPLEDRM ↔ CONFIG_FB_SIMPLE，**不是**「关掉 DRM」。
+#       CONFIG_DRM_MSM/MDSS/DPU/DSI 和 CONFIG_DRM_PANEL_XIAOMI_UMI 保持打开
+#       （umi.config:93-101），mdss KMS 照样绑面板接管 cont-splash，
+#       所以不要把这条路线当成"不经过 DRM core/KMS/GEM"。
+#       它只是让 fbcon 走 fb_simple 那个 framebuffer，没有 drm_panic；
+#       Kconfig 里 FB_SIMPLE 带 "depends on !DRM_SIMPLEDRM"，两者互斥。
 #       切到它之后 DRM_PANIC 会变成"编着但没人挂"，不报错但也不干活。
 set -e
 

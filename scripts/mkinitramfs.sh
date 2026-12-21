@@ -103,9 +103,29 @@ fi
 
 echo "== 打包 cpio.gz"
 cd "$BUILD"
-find . -print0 | cpio --null -o -H newc --quiet | gzip -9 > "$WS/out/initramfs.cpio.gz"
-
-ls -l "$WS/out/initramfs.cpio.gz"
+# /bin/sh 没有 pipefail，管道退出码只反映 gzip；拆成三步分别检查，
+# 写到临时文件、全部成功后才替换正式产物，避免 cpio 失败留下的空/截断文件通过下面的体积闸门。
+mkdir -p "$WS/out"
+TMP_LIST="$WS/out/.initramfs-list.$$"
+TMP_CPIO="$WS/out/.initramfs-cpio.$$"
+TMP_GZ="$WS/out/.initramfs-cpio.gz.$$"
+if ! find . -print0 > "$TMP_LIST"; then
+	echo "!! find 失败，已中止打包（旧 initramfs.cpio.gz 未动）"
+	rm -f "$TMP_LIST"
+	exit 5
+fi
+if ! cpio --null -o -H newc --quiet < "$TMP_LIST" > "$TMP_CPIO"; then
+	echo "!! cpio 失败，已中止打包（旧 initramfs.cpio.gz 未动）"
+	rm -f "$TMP_LIST" "$TMP_CPIO"
+	exit 5
+fi
+rm -f "$TMP_LIST"
+if ! gzip -9 < "$TMP_CPIO" > "$TMP_GZ"; then
+	echo "!! gzip 失败，已中止打包（旧 initramfs.cpio.gz 未动）"
+	rm -f "$TMP_CPIO" "$TMP_GZ"
+	exit 5
+fi
+rm -f "$TMP_CPIO"
 
 # ---- 体积上限 ----
 # ABL 自己算 ramdisk 的落点，头里的 ramdisk_addr 是死的（实测被忽略）。
@@ -114,19 +134,25 @@ ls -l "$WS/out/initramfs.cpio.gz"
 # 如果 ABL 把我们这个 ramdisk 摆在同一个位置，超过这个数就会**覆盖 ramoops**
 # （表现：pstore 永远是空的，甚至启动就崩）。
 # 现在只有 663 KB（约 46%），但加了东西容易忘 —— 所以在这里卡一道。
-SIZE=$(wc -c < "$WS/out/initramfs.cpio.gz")
+# 闸门必须在**落盘到 out/ 之前**：超限时只删临时文件，正式产物保持上一次的好版本，
+# 否则 exit 4 会把 oversize 的 cpio.gz 留在 out/，下次打包直接复用它（stale）。
+SIZE=$(wc -c < "$TMP_GZ")
 LIMIT_WARN=$((1100 * 1024))
 LIMIT_HARD=$((1350 * 1024))
 if [ "$SIZE" -ge "$LIMIT_HARD" ]; then
 	echo "!! initramfs 有 $SIZE 字节，超过安全上限 $LIMIT_HARD"
 	echo "   0xafe9f000(下游 ramdisk 落点) 到 0xb0000000(ramoops 起点) 只有 1,449,984 字节。"
 	echo "   要么把东西挪到 USB 里，要么把 ramoops 挪到别处（见 DIAGNOSIS.md 的 ramoops 一节）。"
+	rm -f "$TMP_GZ"
 	exit 4
 elif [ "$SIZE" -ge "$LIMIT_WARN" ]; then
 	echo "   · 注意：initramfs 已到 $SIZE 字节（安全上限 $LIMIT_HARD）"
 else
 	echo "== 体积 OK：$SIZE 字节（上限 $LIMIT_HARD，约 $((SIZE * 100 / LIMIT_HARD))%）"
 fi
+
+mv "$TMP_GZ" "$WS/out/initramfs.cpio.gz"
+ls -l "$WS/out/initramfs.cpio.gz"
 
 echo "== 内容预览"
 zcat "$WS/out/initramfs.cpio.gz" | cpio -t --quiet 2>/dev/null | head -20

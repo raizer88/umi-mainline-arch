@@ -50,22 +50,41 @@ class Node:
 
 
 def parse(data):
+    if len(data) < 40:
+        raise ValueError("DTB 太短：%d 字节，头部需要 40 字节" % len(data))
     hdr = struct.unpack_from(">10I", data, 0)
-    magic, totalsize, off_struct, off_strings, off_rsvmap, version, lastcomp = hdr[:7]
+    (magic, totalsize, off_struct, off_strings, off_rsvmap,
+     version, lastcomp, boot_cpuid, size_strings, size_struct) = hdr
     if magic != FDT_MAGIC:
         raise ValueError("不是 FDT（magic=0x%08x）" % magic)
-    strings = data[off_strings:]
+    if totalsize < 40 or totalsize > len(data):
+        raise ValueError("DTB totalsize 非法：%d（文件 %d 字节）" % (totalsize, len(data)))
+    if off_struct < 40 or off_struct % 4 or size_struct % 4 or off_struct + size_struct > totalsize:
+        raise ValueError("DTB 结构块非法：off=%d size=%d totalsize=%d" %
+                         (off_struct, size_struct, totalsize))
+    if off_strings < 40 or off_strings + size_strings > totalsize:
+        raise ValueError("DTB 字符串块非法：off=%d size=%d totalsize=%d" %
+                         (off_strings, size_strings, totalsize))
+    strings = data[off_strings:off_strings + size_strings]
+    end_struct = off_struct + size_struct
     root = None
     cur = None
     p = off_struct
-    while True:
+    ended = False
+    while p < end_struct:
+        tokpos = p
+        if p + 4 > end_struct:
+            raise ValueError("DTB 结构块截断 @0x%x" % tokpos)
         tok = struct.unpack_from(">I", data, p)[0]
         p += 4
         if tok == 1:  # FDT_BEGIN_NODE
-            end = data.index(b"\0", p)
+            if cur is None and root is not None:
+                raise ValueError("DTB 根节点之后还有节点 @0x%x" % tokpos)
+            end = data.find(b"\0", p, end_struct)
+            if end < 0:
+                raise ValueError("DTB 节点名越界 @0x%x" % tokpos)
             name = data[p:end].decode("utf-8", "replace")
-            p = end + 1
-            p = (p + 3) & ~3
+            p = (end + 4) & ~3
             n = Node(name, cur, 0 if cur is None else cur.depth + 1)
             if cur is None:
                 root = n          # 第一个 BEGIN_NODE 才是真正的根节点
@@ -73,23 +92,41 @@ def parse(data):
                 cur.children.append(n)
             cur = n
         elif tok == 2:  # FDT_END_NODE
-            cur = cur.parent
             if cur is None:
-                break
+                raise ValueError("DTB 多余的 FDT_END_NODE @0x%x" % tokpos)
+            cur = cur.parent
         elif tok == 3:  # FDT_PROP
+            if cur is None:
+                raise ValueError("DTB 属性不在节点内 @0x%x" % tokpos)
+            if p + 8 > end_struct:
+                raise ValueError("DTB 属性头越界 @0x%x" % tokpos)
             ln, nameoff = struct.unpack_from(">II", data, p)
             p += 8
+            if ln > end_struct - p:
+                raise ValueError("DTB 属性值越界 @0x%x（len=%d）" % (tokpos, ln))
             val = data[p:p + ln]
             p = (p + ln + 3) & ~3
-            end = strings.index(b"\0", nameoff)
+            if nameoff >= len(strings):
+                raise ValueError("DTB 属性名越界 @0x%x（nameoff=%d，strings=%d）" %
+                                 (tokpos, nameoff, len(strings)))
+            end = strings.find(b"\0", nameoff)
+            if end < 0:
+                raise ValueError("DTB 属性名缺少终止符 @0x%x（nameoff=%d）" % (tokpos, nameoff))
             pname = strings[nameoff:end].decode("utf-8", "replace")
             cur.props[pname] = val
         elif tok == 4:  # FDT_NOP
             pass
         elif tok == 9:  # FDT_END
+            if cur is not None:
+                raise ValueError("DTB FDT_END 前有未闭合节点 @0x%x" % tokpos)
+            ended = True
             break
         else:
-            raise ValueError("坏 token 0x%x @0x%x" % (tok, p - 4))
+            raise ValueError("坏 token 0x%x @0x%x" % (tok, tokpos))
+    if not ended:
+        raise ValueError("DTB 结构块缺少 FDT_END 或未闭合（off=%d end=%d）" % (off_struct, end_struct))
+    if root is None:
+        raise ValueError("DTB 结构块没有根节点")
     return root, totalsize
 
 
@@ -139,8 +176,11 @@ def cmd_ids(a):
     else:
         print("   OK  board-id = 43（umi）")
     mid = found.get("qcom,msm-id")
-    if not mid or mid[0] != 356:
+    if not mid or mid[0] != 356 or len(mid) < 2:
         print("!! qcom,msm-id 应为 <356 0x20001>（SM8250/kona v2.1）")
+        ok = False
+    elif mid[1] != 0x20001:
+        print("!! qcom,msm-id revision 错误：0x%x，应为 0x20001（kona v2.1）" % mid[1])
         ok = False
     else:
         print("   OK  msm-id = <356 0x%x>" % mid[1])
@@ -231,7 +271,10 @@ def main():
             p.add_argument("name", nargs="?")
         p.set_defaults(func=fn)
     a = ap.parse_args()
-    return a.func(a)
+    try:
+        return a.func(a)
+    except ValueError as e:
+        sys.exit("错误：%s" % e)
 
 
 if __name__ == "__main__":

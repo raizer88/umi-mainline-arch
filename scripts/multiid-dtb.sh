@@ -32,9 +32,10 @@ fi
 
 dtc -I dts -O dtb -o "$DST" "$TMP" 2>/dev/null
 ls -l "$DST"
-echo "== 用 dtb.py 复核："
-python3 - "$DST" <<'EOF' 2>/dev/null || true
-import sys, subprocess
-EOF
+echo "== 复核 DTB 内容："
+if ! dtc -I dtb -O dts "$DST" 2>/dev/null | grep -q 'msm-id = <0x164 0x20001>, <0x164 0x20000>'; then
+	echo "!! DTB 里没有展开后的 msm-id，检查 $TMP"
+	exit 4
+fi
 echo "   复核命令： python tools\\dtb.py ids out\\sm8250-xiaomi-umi-multiid.dtb"
 echo "== 完成。打包时加 --dtb $DST"

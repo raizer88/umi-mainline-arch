@@ -51,8 +51,8 @@ The passphrase lives only in `/etc/wpa_supplicant/wpa_supplicant-wlan0.conf`
 
 | File | Purpose |
 |---|---|
-| `umi-audio-init.sh` | loads the q6 modules, opens the MultiMedia1 route, sets amp levels |
-| `umi-audio-init.service` | runs the above at boot, `DIGITAL_PCT=100 ANALOG_PCT=100` |
+| `umi-audio-init.sh` | loads the q6 modules, opens the MultiMedia1 route |
+| `umi-audio-init.service` | runs the above at boot |
 | `ucm2/sm8250/Xiaomi Mi 10.conf` | UCM card file, installed under the **driver** name |
 | `ucm2/Xiaomi/umi/HiFi.conf` | UCM use case; carries the amp levels |
 | `pulse/99-umi.conf` | PulseAudio: default sink, volume |
@@ -120,14 +120,18 @@ PermitRootLogin prohibit-password
 ```
 
 The public key is the same for both accounts; the private key stays on the
-Windows host at `C:/Users/panza/.ssh/umi_ed25519`. Test:
+Windows host at `C:/Users/panza/.ssh/umi_ed25519`. Append
+`deploy/ssh-config.example` to `C:\Users\panza\.ssh\config` (outside the
+agent's write scope) and replace `<IP-DI-UMI>` with the phone's current LAN
+IP, or reserve that address in the router's DHCP server. Then test:
 
 ```sh
-ssh -i C:/Users/panza/.ssh/umi_ed25519 root@192.168.1.253
-ssh -i C:/Users/panza/.ssh/umi_ed25519 umi@192.168.1.253
+ssh umi
+ssh umi-user
 ```
 
-`deploy/ssh-config.example` contains ready-made `Host` blocks for
-`umi`/`umi-usb` (root) and `umi-user`/`umi-user-usb` (`umi`). Append it to
-`C:\Users\panza\.ssh\config` (that directory is outside the agent's write
-scope). The WiFi address is the reliable path; `usb0` is `192.168.42.1`.
+`deploy/ssh-config.example` contains the `Host` blocks for
+`umi`/`umi-usb` (root) and `umi-user`/`umi-user-usb` (`umi`). The WiFi
+address is the reliable path; `usb0` is `192.168.42.1`.
+For mDNS instead of the IP, install `avahi` and `nss-mdns` on the device and
+an mDNS resolver on the PC; this repo does not set up either.

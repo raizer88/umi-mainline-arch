@@ -30,10 +30,25 @@ fi
 if [ -z "${LIBCLANG_PATH:-}" ] && [ -e /usr/lib/llvm22/lib/libclang.so ]; then
 	export LIBCLANG_PATH=/usr/lib/llvm22/lib
 fi
+if ! command -v rustc >/dev/null 2>&1 || ! command -v bindgen >/dev/null 2>&1; then
+	echo "!! 没有 Rust 工具链（rustc / bindgen）：RUST/QR 符号会被 Kconfig 静默丢弃。"
+	if grep -q '^CONFIG_RUST=y' "$FRAGMENT" 2>/dev/null; then
+		echo "!! 但 $FRAGMENT 要求 CONFIG_RUST=y：不要继续，否则 .config 里 RUST/QR 会整片消失。"
+		echo "   装工具链（scripts/install-rust.sh）或显式去掉 CONFIG_RUST/QR 再跑。"
+		exit 3
+	fi
+fi
+
+TC=${TC:-gcc}
+case "$TC" in
+gcc)  MAKEFLAGS_TC="ARCH=arm64 CROSS_COMPILE=aarch64-none-elf-" ;;
+llvm) MAKEFLAGS_TC="ARCH=arm64 LLVM=1" ;;
+*) echo "TC 只能是 gcc 或 llvm"; exit 1 ;;
+esac
 
 mkdir -p "$OUT"
 echo "== [1/3] defconfig"
-make -s -C "$TREE" ARCH=arm64 CROSS_COMPILE=aarch64-none-elf- O="$OUT" defconfig
+make -s -C "$TREE" $MAKEFLAGS_TC O="$OUT" defconfig
 
 echo "== [2/3] 合并 $FRAGMENT"
 F="$OUT/frag.clean"
@@ -50,7 +65,7 @@ while IFS= read -r line; do
 done < "$FRAGMENT"
 [ "$bad" = 0 ] || { echo "!! 片段里有非法指令"; exit 2; }
 cat "$F" >> "$OUT/.config"
-make -s -C "$TREE" ARCH=arm64 CROSS_COMPILE=aarch64-none-elf- O="$OUT" olddefconfig 2>/dev/null
+make -s -C "$TREE" $MAKEFLAGS_TC O="$OUT" olddefconfig
 
 echo "== [3/3] 结果"
 cp -f "$OUT/.config" "$WS/out/config-candidate"
@@ -58,4 +73,4 @@ echo "   候选配置写到 out/config-candidate（out/config-effective 保持�
 echo "   「当前 out/Image.gz 是用哪份配置编出来的」，要等到重编才会更新）"
 PY=python3
 command -v python3 >/dev/null 2>&1 || PY=python
-$PY "$WS/tools/config-audit.py" "$OUT/.config" --fragment "$FRAGMENT" || true
+$PY "$WS/tools/config-audit.py" "$OUT/.config" --fragment "$FRAGMENT"

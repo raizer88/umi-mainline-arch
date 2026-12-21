@@ -6,10 +6,10 @@
  *           -> two CS35L41 amps (I2C control + I2S audio) -> receiver + speaker
  * Capture:  WCD938x over SoundWire (swr1/swr2) + LPASS VA macro DMICs
  *
- * Values come from THIS unit's stock dtbo (fragment@125), not from another
- * board: the amps are at 0x40 (RCV, IRQ 113) and 0x41 (LCV, IRQ 112), sharing
- * reset GPIO 114 on i2c3 (qupv3_se3). A CSOT variant of the same phone uses
- * 0x42 for the second amp; do not mix the two.
+ * Measured on this unit (see docs/AUDIO.md), not taken from another board:
+ * the amps are at 0x40 (bottom speaker, RCV, IRQ 113) and 0x42 (top
+ * receiver, LCV, IRQ 112), sharing reset GPIO 114 on i2c3 (qupv3_se3).
+ * 0x41 does not ACK on I2C; do not use it (it is the CSOT variant).
  *
  * Requirements outside this file:
  *   - CONFIG_SND_SOC_CS35L41{,_I2C,_LIBRARY}
@@ -81,6 +81,9 @@
 		compatible = "qcom,wcd9380-codec";
 		status = "okay";
 		reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&umi_wcd_reset_default>;
+		pinctrl-1 = <&umi_wcd_reset_sleep>;
 
 		vdd-buck-supply = <&vreg_s4a_1p8>;
 		vdd-rxtx-supply = <&vreg_s4a_1p8>;

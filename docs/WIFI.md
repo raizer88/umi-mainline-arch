@@ -747,6 +747,12 @@ ping 1.1.1.1 → 0% packet loss
 
 ## 13. 固定 MAC（路由器绑定规则要用）
 
+Nel DTS attuale (`dts/sm8250-xiaomi-umi-wifi.dts`, nodo `wifi@0` sotto
+`&pcieport0`) il `local-mac-address` fisso è di nuovo presente:
+`00:03:7f:12:a4:a4`, il MAC misurato su questa unità, stabile tra i boot.
+Il DTB è condiviso: su più unità dello stesso DTB va spostato in un overlay
+per-unità, altrimenti tutte userebbero lo stesso indirizzo.
+
 不打 local-mac-address 时，QCA6390 的固件**每次开机现生成一个 MAC**
 （实测  0:03:7f:12: 后面依次是 e7:e7 / 89:89 / 19:19 / 5:a5 /
 9c:9c），路由器的转发/MAC 绑定规则就没法用。
@@ -755,6 +761,9 @@ ping 1.1.1.1 → 0% packet loss
 add 事件之后才把固件的 MAC 写进 netdev，会把 udev 设的值盖掉（实测
 
 etworkctl 显示 Link File 已生效，但 ip link 里还是固件那个）。
+
+Anche `ip link set wlan0 address ...` funziona solo a caldo e non è
+persistente: al riavvio il firmware QCA6390 ne genera uno nuovo.
 
 正确做法是在 DT 里给 wifi@0 加属性：
 

@@ -1,0 +1,30 @@
+﻿diff --git a/scripts/mk-arch-rootfs.sh b/scripts/mk-arch-rootfs.sh
+index 61aaba2..349ca5e 100644
+--- a/scripts/mk-arch-rootfs.sh
++++ b/scripts/mk-arch-rootfs.sh
+@@ -48,6 +48,10 @@ echo "== ext4 建好了"
+ 
+ # ---- 2. 解压 tarball -------------------------------------------------------
+ mkdir -p "$MNT"
++if mountpoint -q "$MNT"; then
++	echo "!! $MNT 已经挂着，先卸载再运行本脚本（避免把内容写进别的镜像）"
++	exit 1
++fi
+ mount -o loop "$OUT" "$MNT"
+ trap 'umount "$MNT" 2>/dev/null || true' EXIT INT TERM
+ 
+diff --git a/scripts/mk-mini-rootfs.sh b/scripts/mk-mini-rootfs.sh
+index 927ce14..ab5e8c9 100644
+--- a/scripts/mk-mini-rootfs.sh
++++ b/scripts/mk-mini-rootfs.sh
+@@ -30,6 +30,10 @@ truncate -s "${SIZE_MB}M" "$OUT"
+ mkfs.ext4 -q -F -L umimini -m 0 -b 4096 "$OUT"
+ 
+ mkdir -p "$MNT"
++if mountpoint -q "$MNT"; then
++	echo "!! $MNT 已经挂着，先卸载再运行本脚本（避免把内容写进别的镜像）"
++	exit 1
++fi
+ mount -o loop "$OUT" "$MNT"
+ trap 'umount "$MNT" 2>/dev/null || true' EXIT INT TERM
+ 

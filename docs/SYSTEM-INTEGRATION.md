@@ -124,11 +124,11 @@ The stock power-supply class does **not** expose
 is empty. The active charger is `pm8150b`; `bq2597x` may probe as
 `Standalone`/`Part Num:0` and is not the main charger.
 
-On the field unit `pm8150b-charger/charging_enabled` is writable:
+On the field unit `pm8150b_charger/charging_enabled` is writable:
 
 ```sh
-echo 0 | sudo tee /sys/class/power_supply/pm8150b-charger/charging_enabled
-echo 1 | sudo tee /sys/class/power_supply/pm8150b-charger/charging_enabled
+echo 0 | sudo tee /sys/class/power_supply/pm8150b_charger/charging_enabled
+echo 1 | sudo tee /sys/class/power_supply/pm8150b_charger/charging_enabled
 ```
 
 A fixed 80/70 cut-off was tried first and measured to be the wrong shape: the unit

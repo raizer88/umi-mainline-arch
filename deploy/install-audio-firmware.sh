@@ -17,21 +17,37 @@ FW=/lib/firmware/qcom/sm8250/xiaomi/umi
 
 [ -b "$PART" ] || { echo "missing $PART" >&2; exit 1; }
 
+cleanup() {
+	if mountpoint -q "$MNT"; then
+		umount "$MNT" 2>/dev/null || true
+	fi
+}
+trap cleanup EXIT
+
 mkdir -p "$MNT"
 mountpoint -q "$MNT" || mount -o ro "$PART" "$MNT"
 
 [ -f "$MNT/image/adsp.mdt" ] || { echo "no image/adsp.mdt on $PART" >&2; exit 1; }
+[ -f "$MNT/image/adsp.b00" ] || { echo "no image/adsp.b00 on $PART" >&2; exit 1; }
 
 mkdir -p "$FW"
 n=0
 for f in "$MNT"/image/adsp.*; do
-	install -m 644 "$f" "$FW/$(basename "$f")"
+	[ -f "$f" ] || continue
+	if ! install -m 644 "$f" "$FW/$(basename "$f")"; then
+		echo "failed to install $f into $FW" >&2
+		exit 1
+	fi
 	n=$((n + 1))
 done
 
 # pd-mapper reads these from the same directory.
 for f in adspr.jsn adspua.jsn; do
-	[ -f "$MNT/image/$f" ] && install -m 644 "$MNT/image/$f" "$FW/$f"
+	[ -f "$MNT/image/$f" ] || continue
+	if ! install -m 644 "$MNT/image/$f" "$FW/$f"; then
+		echo "failed to install $MNT/image/$f into $FW" >&2
+		exit 1
+	fi
 done
 
 echo "installed $n ADSP files into $FW"

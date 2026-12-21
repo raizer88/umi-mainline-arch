@@ -107,6 +107,8 @@ MUST = [
     # ---- 必须是保守值的（bring-up） ----
     ("ARM64_VA_BITS", "48", "52-bit VA 要走 LVA/LPA2 运行时回退，盲调阶段先固定 48"),
     ("ARM64_ERRATUM_1508412", "y", "Cortex-A77 数据损坏，必须开"),
+    ("QCOM_CPR", "y", "CPU CPR voltage table; default since 2026-12-21"),
+    ("ARM_QCOM_CPUFREQ_HW", "y", "EPSS cpufreq-hw; default since 2026-12-21"),
 ]
 
 MUST_NOT = [
@@ -117,8 +119,6 @@ MUST_NOT = [
     # 保守组
     ("ARM_PSCI_CPUIDLE", "bring-up 先不开；cpuidle 挂住时屏幕还没起来"),
     ("ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT", "先放行，避免漏一个 iommus 就 DMA abort"),
-    ("QCOM_CPR", "会改写 CPU 电压表"),
-    ("ARM_QCOM_CPUFREQ_HW", "同上"),
     # 注意：CPU_IDLE 是关不掉的（drivers/acpi/Kconfig:269 的 ACPI_PROCESSOR 会 select 它，
     # 而 arm64 defconfig 里 ACPI=y）。关掉 ARM_PSCI_CPUIDLE 就够了 —— 没有驱动注册，
     # cpuidle core 会直接走 default_idle_call() → WFI。

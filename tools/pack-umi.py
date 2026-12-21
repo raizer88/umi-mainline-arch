@@ -31,6 +31,7 @@ import os
 import struct
 import subprocess
 import sys
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bootimg import BootImg, DEF_DTB_ADDR  # noqa: E402
@@ -75,10 +76,14 @@ def check_kernel_payload(blob, what="kernel"):
     problems = []
     if blob[:2] == GZIP_MAGIC:
         try:
-            img = gzip.decompress(blob)
+            img, tail = gunzip_kernel(blob)
         except Exception as e:                      # noqa: BLE001
             problems.append("%s 是 gzip 但解压失败：%s" % (what, e))
             return problems
+        if tail:
+            p = check_appended_fdt(tail, what)
+            if p:
+                problems.append(p)
         if img[56:60] != ARM64_MAGIC:
             problems.append("%s 解压后 offset 56 不是 ARM\\x64 魔数 → 不是 arm64 Image"
                             % what)
@@ -95,6 +100,32 @@ def check_kernel_payload(blob, what="kernel"):
                     " —— ABL 会把它当 32 位内核，直接黑屏回 fastboot"
                     % (what, blob[:8].hex()))
     return problems
+
+
+def gunzip_kernel(blob):
+    """解压 kernel 的第一个 gzip 成员，返回 (Image, 流后面的尾随数据)。
+
+    Image.gz-dtb（--dtb-mode v0-append）的 DTB 挂在 gzip 流后面：gzip.decompress()
+    会把 FDT 当成第二个 gzip 成员然后报 BadGzipFile，看起来像镜像坏了，其实正常。
+    只解第一个成员，尾部留在 unused_data（与 bootimg.embedded_dtbs() 同一配方）。
+    流没有到 Z_STREAM_END（截断、缺 CRC/ISIZE）时 d.eof 为 False：拒绝部分输出。"""
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)   # 16 = 按 gzip 头解析
+    img = d.decompress(blob) + d.flush()
+    if not d.eof:
+        raise ValueError("gzip 流被截断（未到 Z_STREAM_END）")
+    return img, d.unused_data
+
+
+def check_appended_fdt(tail, what="kernel"):
+    """校验 gzip 流后面的尾随数据：空的直接放行，否则必须是完整的 FDT。"""
+    if len(tail) < 8 or tail[:4] != FDT_MAGIC:
+        return ("%s 在 gzip 流之后有 %d 字节不是 FDT 的尾随数据（前 4 字节 %r）"
+                % (what, len(tail), tail[:4]))
+    total = struct.unpack(">I", tail[4:8])[0]
+    if total < 8 or total > len(tail):
+        return ("%s 尾部 FDT 的 totalsize=%d 与应用到的 %d 字节不符"
+                % (what, total, len(tail)))
+    return None
 
 
 def main():
@@ -127,6 +158,17 @@ def main():
     for p in check_kernel_payload(kernel):
         fatal.append(p)
         print("   !! " + p)
+    if a.dtb_mode == "v0-append" and kernel[:2] == GZIP_MAGIC and not fatal:
+        try:
+            _, kernel_tail = gunzip_kernel(kernel)
+        except Exception:                           # noqa: BLE001
+            kernel_tail = b""
+        if kernel_tail:
+            # 已经带着 FDT 的 Image.gz-dtb 再拼 dtb 会变成两个 FDT 连在一起；
+            # 不猜 ABL 会选哪个，直接要求传不带尾部的 Image.gz（或先剥掉尾部）。
+            fatal.append("kernel 已经在 gzip 流后带 FDT（%d 字节）：v0-append 会再拼一个 dtb，"
+                         "拒绝产生双重 FDT（改传 Image.gz 或先剥离尾部）" % len(kernel_tail))
+            print("   !! " + fatal[-1])
     if not fatal:
         print("   OK  gzip + ARM\\x64，ABL 会走 64 位路径")
 
@@ -160,6 +202,9 @@ def main():
     b.dtb_addr = DEF_DTB_ADDR
     b.cmdline = (a.cmdline or DEFAULT_CMDLINE).encode()
     b.name = b"umi-mainline"
+    # 没有模板也要给 os_version：ABL 的 boot_verify 会看它（原厂 13.0.0 = 436208003）。
+    # 以前只有 --template 分支才赋值，默认路径写进头里的就是 0。
+    b.os_version = 436208003
 
     if a.template:
         t = BootImg.load(a.template)
@@ -167,6 +212,9 @@ def main():
               % (os.path.basename(a.template), t.page_size, t.header_version,
                  t.kernel_addr, t.ramdisk_addr, t.tags_addr, t.dtb_addr))
         print("   模板 cmdline: %r" % t.cmdline_str())
+        if not a.cmdline:                    # 显式 --cmdline 优先，否则继承原厂模板
+            b.cmdline = t.cmdline
+            b.extra_cmdline = t.extra_cmdline
         b.page_size = t.page_size or 4096
         b.os_version = t.os_version          # ★ ABL 的 boot_verify 会看这个；原厂 13.0.0
         b.name = b""                         # 原厂 name 是空的，别给自己加变量
@@ -239,6 +287,9 @@ def main():
         print("      真正生效的是编译进 Image 的那一份。要改 cmdline 必须重编内核。")
         print("下一步（手机进 fastboot 后）：")
         print("    fastboot boot %s" % os.path.basename(out))
+    else:
+        os.unlink(out)
+        print("== 已删除自检失败的 %s（不可刷写）" % out)
     return 0 if ok else 4
 
 

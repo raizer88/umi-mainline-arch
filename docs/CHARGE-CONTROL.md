@@ -4,7 +4,7 @@ The stock `power_supply` class on this kernel does not expose
 `charge_control_end_threshold`, and on some units `/sys/class/power_supply/battery/*`
 is empty. The active charger is `pm8150b` (`bq2597x` may probe as
 `Standalone`/`Part Num:0` and is not the main charger), and on the field unit
-`pm8150b-charger/charging_enabled` is writable.
+`pm8150b_charger/charging_enabled` is writable.
 
 So the charge policy of a unit that sits on a charger 24/7 is software. This page
 records what was measured, the policy that follows from it, and how to verify it.
@@ -72,7 +72,7 @@ former 80/70 units were removed from the repository (they remain in git history)
 systemctl list-timers 'umi-charge*'
 journalctl -t umi-charge-trickle -n 20
 cat /sys/class/power_supply/qcom-battery/capacity
-cat /sys/class/power_supply/pm8150b-charger/charging_enabled
+cat /sys/class/power_supply/pm8150b_charger/charging_enabled
 ```
 
 A healthy unit alternates `charging_enabled` 0/1 while the capacity sits between
@@ -81,7 +81,7 @@ the PMIC temperature at the same time; anything else is not a verification.
 
 ## Failure modes
 
-- **Wrong sysfs names.** `qcom-battery` and `pm8150b-charger` are per-unit. A
+- **Wrong sysfs names.** `qcom-battery` and `pm8150b_charger` are per-unit. A
   renamed node makes the script log `ERRORE: ... non scrivibile/leggibile` once
   and then do nothing — which is exactly why the logging exists: without it the
   unit would float at 100 % unnoticed.

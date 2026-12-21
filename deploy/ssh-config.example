@@ -1,9 +1,14 @@
 # Append this to C:\Users\panza\.ssh\config (outside the workspace write scope).
 # Requires the private key C:/Users/panza/.ssh/umi_ed25519.
 # WiFi is the reliable path; usb0 is 192.168.42.1.
+# The WiFi address is a DHCP lease and changes: never hardcode it. Replace
+# <IP-DI-UMI> with umi's current LAN IP (192.168.1.250 at the time of writing)
+# or reserve that address for umi in the router's DHCP server. Alternatively,
+# for mDNS, install avahi and nss-mdns on the device and an mDNS resolver on
+# the PC: this repo does not set up either.
 
 Host umi
-    HostName 192.168.1.253
+    HostName <IP-DI-UMI>
     User root
     IdentityFile C:/Users/panza/.ssh/umi_ed25519
     IdentitiesOnly yes
@@ -19,7 +24,7 @@ Host umi-usb
     ServerAliveInterval 30
 
 Host umi-user
-    HostName 192.168.1.253
+    HostName <IP-DI-UMI>
     User umi
     IdentityFile C:/Users/panza/.ssh/umi_ed25519
     IdentitiesOnly yes

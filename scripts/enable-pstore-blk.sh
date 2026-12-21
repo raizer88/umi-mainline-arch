@@ -27,9 +27,11 @@ fi
 
 CFG=$WS/config/umi.config
 
-if grep -q 'pstore_blk.blkdev=' "$CFG"; then
-	echo "== umi.config 里已经有 pstore_blk.blkdev，先把它删掉"
-	sed -i 's/ pstore_blk\.blkdev=[^"]*//' "$CFG"
+if grep -q 'pstore_blk\.\(blkdev\|best_effort\|kmsg_size\)=' "$CFG"; then
+	echo "== umi.config 里已经有 pstore_blk 参数，先把它删掉"
+	# 例：CONFIG_CMDLINE="console=tty0 pstore_blk.blkdev=8:15 console=ttyMSM0,115200n8 loglevel=8"
+	# 匹配到空格或引号为止，只删 pstore_blk 参数，前后的 console/loglevel 保留。
+	sed -i 's/ pstore_blk\.\(blkdev\|best_effort\|kmsg_size\)=[^ "]*//g' "$CFG"
 fi
 
 # 在 CONFIG_CMDLINE 末尾加上参数

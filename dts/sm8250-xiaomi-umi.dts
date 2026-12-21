@@ -6,18 +6,19 @@
  *   那时候故意不打开 mdss，让 simpledrm 接管 ABL 留下的 cont-splash，
  *   屏幕上能直接看到内核 log —— 没有 UART 时这是唯一可靠的观测手段。
  *
- * 阶段二（当前）：打开 mdss / DPU / DSI0 / 7nm PHY，验证显示子系统能 probe。
- *   ★ 面板节点（dts/xiaomi-umi-panels.dtsi）**默认不 include**。
- *     没有 panel 就：
+ * 阶段二（已完成）：打开 mdss / DPU / DSI0 / 7nm PHY，验证显示子系统能 probe。
+ *   当时面板节点（dts/xiaomi-umi-panels.dtsi）**默认不 include**：
  *       - devm_drm_of_get_bridge() 返回 -ENODEV
  *       - dsi_bind() 失败 -> msm master bind 失败 -> 不注册 card0
  *       - 因此不会做任何 modeset，屏幕上的 log 和以前完全一样
  *     但 DPU 的 dpu_kms_init()（读 catalog / 开 DISP_CC GDSC / 上 MMCX /
  *     读 MDP 寄存器）在 component_bind_all() **之前**就已经跑完了，
- *     所以这一次启动就能确认 mdss + DPU + DSI + PHY 的电源/时钟/寄存器通路。
+ *     所以那一次启动确认了 mdss + DPU + DSI + PHY 的电源/时钟/寄存器通路。
  *
- * 阶段三：把文件末尾的 #include 取消注释，面板 status="okay" 但带 xiaomi,no-init，
- *   让 DSI 真正 attach 上去、connector 出现、card0 注册 —— 仍然一个字节都不发给面板。
+ * 阶段三（当前，见 :77）：xiaomi-umi-panels.dtsi 已经**无条件 include**，
+ *   面板 status="okay" 但带 xiaomi,no-init，让 DSI 真正 attach 上去、connector 出现、
+ *   card0/card1 注册、fbdev 做一次 modeset 并锁 DSI PLL —— 仍然一个字节都不发给面板。
+ *   ★ 也就是说：现在的启动**不再**是"只有 simpledrm"，会有 DSI attach 和 modeset。
  *
  * 阶段四：去掉 xiaomi,no-init，真正发 init 序列，亮度从 bl-min 起。
  *
@@ -109,8 +110,8 @@
 		compatible = "qcom,qca6390-pmu";
 
 		vddaon-supply = <&vreg_s6a_0p95>;
-		vddpmu-supply = <&vreg_s6a_0p95>;
-		vddrfa0p95-supply = <&vreg_s6a_0p95>;
+		vddpmu-supply = <&vreg_s2f_0p95>;
+		vddrfa0p95-supply = <&vreg_s2f_0p95>;
 		vddrfa1p3-supply = <&vreg_s8c_1p35>;
 		vddrfa1p9-supply = <&vreg_s5a_1p9>;
 		vddpcie1p3-supply = <&vreg_s8c_1p35>;

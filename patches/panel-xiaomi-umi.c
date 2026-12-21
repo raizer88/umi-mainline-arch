@@ -179,8 +179,8 @@ static int umi_panel_send_one(struct umi_panel *ctx, u8 dtype,
 		return mipi_dsi_dcs_write(dsi, pl[0], pl + 1, plen - 1);
 
 	default:
-		dev_warn(&dsi->dev, "unknown dtype 0x%02x, skipped\n", dtype);
-		return 0;
+		dev_err(&dsi->dev, "unknown dtype 0x%02x\n", dtype);
+		return -EINVAL;
 	}
 }
 
@@ -664,7 +664,9 @@ static int umi_panel_parse_dt(struct umi_panel *ctx)
 	if (ret)
 		return dev_err_probe(dev, ret, "missing xiaomi,panel-height\n");
 
-	of_property_read_u32(np, "xiaomi,framerate", &c->framerate);
+	ret = of_property_read_u32(np, "xiaomi,framerate", &c->framerate);
+	if (ret)
+		return dev_err_probe(dev, ret, "missing xiaomi,framerate\n");
 	of_property_read_u32(np, "xiaomi,h-front-porch", &c->hfp);
 	of_property_read_u32(np, "xiaomi,h-back-porch", &c->hbp);
 	of_property_read_u32(np, "xiaomi,h-pulse-width", &c->hpw);
@@ -675,19 +677,45 @@ static int umi_panel_parse_dt(struct umi_panel *ctx)
 	of_property_read_u32(np, "xiaomi,physical-width-mm", &c->width_mm);
 	of_property_read_u32(np, "xiaomi,physical-height-mm", &c->height_mm);
 	/*
-	 * 下游 DT 里这两个属性的单位是 **0.1 mm**，不是 mm：本机这块 6.67" 的
-	 * AMOLED 是真的 71.0 x 153.7 mm，而 dump 出来的值是 710 / 1537。
+	 * 这两个属性的单位取决于 DT 的来源，不能一刀切：
 	 *
-	 * 直接当 mm 用的话 connector->display_info 会报 710x1537 mm，也就是
-	 * 「67 寸屏」—— KWin/kscreen 按这个算 DPI，于是默认缩放 1.0，桌面上的
-	 * 东西小到点不动。除以 10 之后 Plasma Mobile 的默认缩放就正常了。
+	 *   - 本 repo 的 dts/xiaomi-umi-panels.dtsi 写的是 <0x47> / <0x9a>，
+	 *     即 71 mm / 154 mm：生成器把下游的
+	 *     qcom,mdss-pan-physical-*-dimension 原样抄过来，这份 DTB 里
+	 *     本来就是毫米；
+	 *   - 另一些下游 dump 用 0.1 mm（docs/KDE.md 里的 710 / 1537），
+	 *     不换算的话 connector->display_info 会报 710x1537 mm（「67 寸屏」），
+	 *     KWin/kscreen 按这个算 DPI，缩放就错了。
 	 *
-	 * 小于 100 的值当成已经是 mm（防止有人手写 DT 时直接写 71）。
+	 * 所以只在数值明显是 0.1 mm 时才除以 10。
+	 *
+	 * ★ 阈值 200 是这么定的。比较是 `> T`，除法是整数除法，所以：
+	 *
+	 *   格式      本机值        要的结果      对 T 的约束
+	 *   mm        71, 154       原样保留      T >= 154   （154 > T 必须为假）
+	 *   0.1 mm    710, 1537     除以 10       T <= 709   （710 > T 必须为真）
+	 *
+	 *   可用区间是 **[154, 709]**，200 在中间；它还有一个物理含义：手机屏
+	 *   的物理边不可能超过 200 mm（20 cm），所以「大于 200」只能是 0.1 mm
+	 *   写法。两个整除结果要注意：710/10 = 71（正确），
+	 *   1537/10 = 153（截断，真值 153.7 mm —— 这 0.7 mm 在这里无所谓）。
+	 *   改这个数时要同时改 docs/KDE.md，两处必须是同一个数字。
 	 */
-	if (c->width_mm >= 100)
+	if (c->width_mm > 200)
 		c->width_mm /= 10;
-	if (c->height_mm >= 100)
+	if (c->height_mm > 200)
 		c->height_mm /= 10;
+	/*
+	 * xiaomi,clockrate 只是下游的 DSI 链路 clock，读出来只为日志和诊断：
+	 * 主线 msm 不读它，真正决定 DSI 时钟的是 get_modes 里按 porch 和
+	 * framerate 算出的 mode->clock。
+	 *
+	 * 不再拿它跟 timing 做「bit clock = pixel clock * bpp / lanes」的比较：
+	 * 那个式子在 DSC 管线上不成立 —— 链路上跑的是压缩流，时钟由 DSC 流
+	 * （slice/packet 结构、厂商留的链路余量）决定，不是按像素算的 bpp/8。
+	 * 用 8 bpp 算出来 472 MHz、DT 声明 682 MHz，对健康硬件也是 −31% 的
+	 * 假警，所以这个检查去掉了。
+	 */
 	of_property_read_u32(np, "xiaomi,clockrate", &c->clockrate);
 	of_property_read_u32(np, "xiaomi,bl-min", &c->bl_min);
 	of_property_read_u32(np, "xiaomi,bl-max", &c->bl_max);
@@ -732,16 +760,36 @@ static int umi_panel_parse_dt(struct umi_panel *ctx)
 		of_property_read_u32(np, "xiaomi,dsc-version", &c->dsc_version);
 		c->dsc_block_pred =
 			of_property_read_bool(np, "xiaomi,dsc-block-prediction");
+
+		/*
+		 * xiaomi,dsc-slice-per-pkt 只描述下游的 DSC timing（一个包里
+		 * 放几个 slice），主线 drm_dsc_config 没有对应字段、msm 也不读。
+		 * 既然不往 dsc_cfg 里塞，至少拿它校验 slice_count：包边界必须
+		 * 落在整 slice 上，否则下游会切出不均匀的包，而 PPS 里看不出来。
+		 */
+		if (c->dsc_slice_per_pkt) {
+			u32 count = c->dsc_slice_width ?
+				DIV_ROUND_UP(c->width, c->dsc_slice_width) : 0;
+
+			if (!count || c->dsc_slice_per_pkt > count ||
+			    count % c->dsc_slice_per_pkt)
+				dev_warn(dev,
+					 "DSC: slice-per-pkt %u does not divide slice_count %u (slice %ux%u, panel %ux%u)\n",
+					 c->dsc_slice_per_pkt, count,
+					 c->dsc_slice_width, c->dsc_slice_height,
+					 c->width, c->height);
+		}
 	}
 
 	c->no_init = of_property_read_bool(np, "xiaomi,no-init");
 
+	/* xiaomi,framerate is mandatory: no silent 60 Hz default. */
 	if (!c->framerate)
-		c->framerate = 60;
+		return dev_err_probe(dev, -EINVAL, "invalid xiaomi,framerate\n");
 
-	dev_info(dev, "panel-id %08x:%06x  %ux%u@%uHz  on-seq %dB  DSC=%d\n",
+	dev_info(dev, "panel-id %08x:%06x  %ux%u@%uHz  clockrate %u Hz  on-seq %dB  DSC=%d\n",
 		 c->panel_id[0], c->panel_id[1], c->width, c->height,
-		 c->framerate, c->on_seq_len, c->dsc);
+		 c->framerate, c->clockrate, c->on_seq_len, c->dsc);
 
 	if (c->no_init)
 		dev_warn(dev, "xiaomi,no-init set: probing only, panel untouched\n");
@@ -877,8 +925,10 @@ static int umi_panel_probe(struct mipi_dsi_device *dsi)
 	ctx->bl = devm_backlight_device_register(&dsi->dev, "umi-panel",
 						 &dsi->dev, ctx, &umi_panel_bl_ops,
 						 &props);
-	if (IS_ERR(ctx->bl))
+	if (IS_ERR(ctx->bl)) {
+		drm_panel_remove(&ctx->panel);
 		return dev_err_probe(&dsi->dev, PTR_ERR(ctx->bl), "backlight registration failed\n");
+	}
 
 	/*
 	 * ★ 这块屏是 dsi_cmd_mode（下游 qcom,mdss-dsi-panel-type = "dsi_cmd_mode"），
@@ -900,18 +950,33 @@ static int umi_panel_probe(struct mipi_dsi_device *dsi)
 
 	dev_info(&dsi->dev, "panel attached (4 lane, cmd mode, RGB888)\n");
 
+	ret = device_create_file(&dsi->dev, &dev_attr_dbg);
+	if (!ret)
+		ret = device_create_file(&dsi->dev, &dev_attr_kick);
+	if (!ret)
+		ret = device_create_file(&dsi->dev, &dev_attr_repower);
+	if (!ret)
+		ret = device_create_file(&dsi->dev, &dev_attr_dsi);
+	if (ret) {
+		device_remove_file(&dsi->dev, &dev_attr_dbg);
+		device_remove_file(&dsi->dev, &dev_attr_kick);
+		device_remove_file(&dsi->dev, &dev_attr_repower);
+		device_remove_file(&dsi->dev, &dev_attr_dsi);
+		mipi_dsi_detach(dsi);
+		drm_panel_remove(&ctx->panel);
+		return dev_err_probe(&dsi->dev, ret, "failed to create sysfs files\n");
+	}
+
 	/*
 	 * 触摸驱动要等面板起来之后再开始采样。MIUI 上时序是「面板 1s、触摸 3.9s」，
 	 * 我们是「触摸 6.5s、面板 6.8s」，AFE 在 VCOM/ELVSS 建立之前就开始采，
 	 * 结果每一帧都被固件判废（STATUS/FRAME_DROP）。这个标志让触摸 probe 用
 	 * -EPROBE_DEFER 排队到面板就绪之后。
+	 *
+	 * ★ 只在 probe 完全成功之后才置位：触摸驱动一看到它就不再 defer，
+	 *   不能让它看见一个马上要失败的 probe。
 	 */
 	WRITE_ONCE(umi_panel_ready, true);
-
-	device_create_file(&dsi->dev, &dev_attr_dbg);
-	device_create_file(&dsi->dev, &dev_attr_kick);
-	device_create_file(&dsi->dev, &dev_attr_repower);
-	device_create_file(&dsi->dev, &dev_attr_dsi);
 
 	return 0;
 }
@@ -919,6 +984,11 @@ static int umi_panel_probe(struct mipi_dsi_device *dsi)
 static void umi_panel_remove(struct mipi_dsi_device *dsi)
 {
 	struct umi_panel *ctx = mipi_dsi_get_drvdata(dsi);
+
+	device_remove_file(&dsi->dev, &dev_attr_dbg);
+	device_remove_file(&dsi->dev, &dev_attr_kick);
+	device_remove_file(&dsi->dev, &dev_attr_repower);
+	device_remove_file(&dsi->dev, &dev_attr_dsi);
 
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);

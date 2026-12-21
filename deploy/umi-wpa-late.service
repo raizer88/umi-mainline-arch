@@ -7,6 +7,11 @@ Documentation=file:/usr/share/doc/umi-mainline/WIFI-WORKAROUND.md
 Type=oneshot
 # Start wpa_supplicant only after the interface/firmware is ready.
 ExecStart=/usr/bin/systemctl start wpa_supplicant@wlan0.service
-ExecStart=/bin/sleep 10
+# Poll wpa_cli until the association completes (timeout 30s) instead of a fixed sleep.
+# On timeout warn and still start dhcpcd (it waits for the carrier); never fail the timeout.
+ExecStart=/bin/sh -c 'i=0; while [ $i -lt 30 ]; do [ "$(wpa_cli -i wlan0 status 2>/dev/null | sed -n "s/^wpa_state=//p")" = "COMPLETED" ] && exit 0; sleep 1; i=$((i+1)); done; echo "umi-wpa-late: wpa_state not COMPLETED after 30s, starting dhcpcd anyway" >&2; exit 0'
 ExecStart=/usr/bin/systemctl start dhcpcd@wlan0.service
 RemainAfterExit=yes
+# Retry the unit after a transient failure (wpa_supplicant/dhcpcd not ready, systemctl error).
+Restart=on-failure
+RestartSec=30s

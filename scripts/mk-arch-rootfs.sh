@@ -26,6 +26,11 @@ OUT=${OUT:-/root/arch/umi-rootfs.img}
 ROOTPW=${ROOTPW:-umi}
 MNT=/mnt/umirootfs
 
+if mountpoint -q "$MNT"; then
+	echo "!! $MNT 已经挂着，先卸载再运行本脚本（避免把内容写进别的镜像）"
+	exit 1
+fi
+
 [ -f "$TAR" ] || { echo "!! 找不到 tarball: $TAR"; exit 1; }
 case "$OUT" in /*) ;; *) echo "!! OUT 要用绝对路径"; exit 1 ;; esac
 

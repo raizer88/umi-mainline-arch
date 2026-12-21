@@ -120,8 +120,11 @@ xiaomi,physical-height-mm = <0x601>;   /* 1537 */
 `fastfetch` 里能看到 `1080x2340 in 67"`，KWin/kscreen 按这个算 DPI 就给了
 scale 1.0。
 
-修法：`patches/panel-xiaomi-umi.c` 里解析后除以 10（≥100 才除，防手写 DT 写
-71 的情况）。修完 `fastfetch` 显示 `in 7"`。
+修法：`patches/panel-xiaomi-umi.c` 里解析后除以 10，但只在值 > 200 时才除
+（防手写 DT 直接写 71/154 mm 的情况）。阈值的可用区间是 **[154, 709]**：
+比较是 `>`，1537/10 还会截断成 153，所以 200 = 20 cm（比任何手机屏都大）
+落在中间。`patches/panel-xiaomi-umi.c` 里那个注释是权威说明，改数字要两处
+一起改。修完 `fastfetch` 显示 `in 7"`。
 
 ## 5. 缩放：scale=2.5
 

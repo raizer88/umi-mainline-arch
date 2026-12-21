@@ -119,13 +119,24 @@ def main():
 
     dtbo = open(a.dtbo, "rb").read()
     ours = set()
-    if a.ours and parse:
-        d = open(a.ours, "rb").read()
-        tot = struct.unpack_from(">I", d, 4)[0]
-        root, _ = parse(d[:tot])
-        sym = next((c for c in root.children if c.name == "__symbols__"), None)
-        if sym:
+    if a.ours:
+        if parse is None:
+            sys.exit("错误：--ours 已给出，但 dtb.py 无法导入（parse 不可用），无法进行 label 比较")
+        try:
+            d = open(a.ours, "rb").read()
+        except OSError as e:
+            sys.exit("错误：无法读取 --ours 文件 %s: %s" % (a.ours, e))
+        try:
+            tot = struct.unpack_from(">I", d, 4)[0]
+            root, _ = parse(d[:tot])
+            if root is None:
+                sys.exit("错误：--ours 文件 %s 缺少根节点，无法进行 label 比较" % a.ours)
+            sym = next((c for c in root.children if c.name == "__symbols__"), None)
+            if sym is None or not sym.props:
+                sys.exit("错误：--ours 文件 %s 缺少 __symbols__ 节点或该节点为空，无法进行 label 比较" % a.ours)
             ours = set(sym.props.keys())
+        except Exception as e:  # noqa: BLE001
+            sys.exit("错误：无法解析 --ours 文件 %s: %s" % (a.ours, e))
 
     tgt_cnt = collections.Counter()
     per_overlay = []

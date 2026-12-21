@@ -6,6 +6,7 @@ gpio-reserved-ranges 叠上去，看「哪些 tile 引脚还活着」。
 
     python3 tools/tile-ranges.py dts/sm8250-xiaomi-umi-common.dtsi
 """
+import os
 import re
 import sys
 
@@ -26,8 +27,11 @@ def compress(v):
 
 def main():
     dtsi = sys.argv[1]
-    src = open("/root/linux/drivers/pinctrl/qcom/pinctrl-sm8250.c",
-               encoding="utf-8", errors="replace").read()
+    # 内核 pinctrl 源码：命令行第 2 个参数优先，其次环境变量，最后保留旧默认值。
+    src_path = (sys.argv[2] if len(sys.argv) > 2
+                else os.environ.get("UMI_KERNEL_PINCTRL",
+                                    "/root/linux/drivers/pinctrl/qcom/pinctrl-sm8250.c"))
+    src = open(src_path, encoding="utf-8", errors="replace").read()
     tiles = {}
     for m in re.finditer(r"PINGROUP\((\d+),\s*(NORTH|SOUTH|WEST)", src):
         tiles.setdefault(m.group(2), []).append(int(m.group(1)))
@@ -40,6 +44,9 @@ def main():
     if m:
         base, cnt = None, None
         nums = [int(x) for x in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(1))]
+        if len(nums) % 2:
+            print("WARN: gpio-reserved-ranges 有 %d 个值（应为偶数），最后一个 %d 未成对，已忽略"
+                  % (len(nums), nums[-1]), file=sys.stderr)
         for v in nums:
             if base is None:
                 base = v
@@ -53,10 +60,7 @@ def main():
         print("%-5s total %3d  保留后可用 %3d : %s" % (t, len(pins), len(alive), compress(alive)))
 
     # 关键引脚
-    for name, p in (("panel reset", 12), ("panel TE", 66), ("hall key", 14),
-                    ("disp-rate", 0x65), ("esd", 0x33)):
-        if name in ("disp-rate", "esd"):
-            continue
+    for name, p in (("panel reset", 12), ("panel TE", 66), ("hall key", 14)):
         print("  %-12s gpio%-3d -> %s" % (name, p, "RESERVED(不可用)" if p in res else "可用"))
     return 0
 

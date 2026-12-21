@@ -12,7 +12,7 @@
 #   1. mount proc/sys/dev, set up output channels (prefer /dev/kmsg)
 #   2. collect info / pstore(ramoops) / block devices / dmesg / subsystem state
 #   3. optional: dump the log to a raw partition (read back with TWRP)
-#   4. USB gadget: CDC-ACM serial + mass storage (FAT image with the logs)
+#   4. USB gadget: CDC-ACM serial + RNDIS network (mass storage dropped)
 #   5. optional: self-test the drm_panic QR screen via debugfs
 #
 # Output goes to: screen (fbcon) and the USB serial port.
@@ -229,7 +229,7 @@ if [ -f /dump-partition ]; then
 	say "==== [6] writing the log to /dev/$PART (read it back with TWRP) ===="
 	if [ -b "/dev/$PART" ]; then
 		SZ=$(cat "/sys/class/block/$PART/size" 2>/dev/null)
-		MIB=$((SZ / 2))
+		MIB=$((SZ / 2048))
 		say "   /dev/$PART size ${MIB} MiB"
 		if [ "$MIB" -ge 1 ] && [ "$MIB" -le 64 ]; then
 			( cat $LOGDIR/info.txt $LOGDIR/pstore.txt $LOGDIR/dmesg.txt >/tmp/dump.txt
