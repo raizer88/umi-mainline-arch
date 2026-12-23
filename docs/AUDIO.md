@@ -275,3 +275,12 @@ If audio comes back silent after a package upgrade, check in this order:
 `pactl get-default-sink` (must not be `auto_null`), then the amp levels, then
 `cat /proc/asound/card0/pcm0p/sub0/hw_params` while playing (expect
 `RW_INTERLEAVED` + `S16_LE`).
+
+For **capture** that comes back as plain digital silence (a `parec` on the Mic
+source gives RMS ~0.5 while the UCM route and all mixer values above are
+correct), also check the WCD938x node of the running DTB: the r6 change
+(`6e93cf8`, kernel #17) added `pinctrl-names = "default", "sleep"` with
+`pinctrl-0/1` pointing at `umi_wcd_reset_default/sleep` on GPIO32, and with
+those three properties the SoundWire TX capture produced only zeros (or
+`WCD Capture … snd_soc_link_prepare: -5`). Removing them and flashing a DTB
+built from the same kernel brought the mic back (RMS 127–175, 23/12/2026).
